@@ -5,6 +5,7 @@
 #include "cumetal/ptx/parser.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cstdint>

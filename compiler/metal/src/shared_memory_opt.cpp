@@ -1,6 +1,7 @@
 #include "shared_memory_opt.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <map>
 #include <optional>
