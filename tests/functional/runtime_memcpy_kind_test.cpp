@@ -1,5 +1,6 @@
 #include "cuda_runtime.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>

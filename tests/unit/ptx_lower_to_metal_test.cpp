@@ -1,5 +1,6 @@
 #include "cumetal/ptx/lower_to_metal.h"
 
+#include <array>
 #include <cstdio>
 #include <string>
 
