@@ -289,123 +289,177 @@ struct SidecarKernel {
     std::vector<DriverGlobalSymbol> globals;
 };
 
+// The most that the driver reads from, or writes to, one ABI sidecar. Every kernel's block repeats the initializer of
+// each global it binds (a global of the largest size is 131,072 hex digits), so what bounds a sidecar is its size and
+// not the number of its records; the writer refuses to publish what the reader would refuse.
+constexpr std::uintmax_t kMaxSidecarBytes = std::uintmax_t{64} << 20;
+// A kernel binds at most 31 Metal buffers, its arguments and its hidden global buffers together.
+constexpr std::size_t kMaxKernelBindings = 31;
+
+enum class SidecarStatus {
+    kAbsent,   // there is no sidecar: a prebuilt metallib that never had one
+    kValid,    // every block was read
+    kInvalid,  // unreadable, over budget or malformed; nothing of it is returned
+};
+
+// The whitespace-separated tokens of a sidecar, one at a time.
+class SidecarTokens {
+public:
+    explicit SidecarTokens(std::istream& in) : in_(in) {}
+    // The next token, not consumed; false at the end of the file.
+    bool peek(std::string* out) {
+        if (!has_ && !(in_ >> token_)) return false;
+        has_ = true;
+        *out = token_;
+        return true;
+    }
+    bool next(std::string* out) {
+        if (!peek(out)) return false;
+        has_ = false;
+        return true;
+    }
+
+private:
+    std::istream& in_;
+    std::string token_;
+    bool has_ = false;
+};
+
 // A V2 sidecar carries one block per kernel in the metallib -- NVIDIA Warp
 // emits a forward and a backward kernel per @wp.kernel, so a generated module
 // routinely holds a dozen. A V1 file holds exactly one block and parses the
-// same way. Returns false for a missing or malformed file; blocks before the
-// malformed one are kept.
-bool parse_abi_sidecar(const std::string& metallib_path, std::vector<SidecarKernel>* kernels) {
+// same way. A record is read by its arity, and `kernel` starts a block only
+// where a record can start. The whole file is validated before anything is
+// returned: a malformed block anywhere makes it kInvalid with no kernels, with
+// the reason in WHY, and never a partial success. A file that does not exist is
+// kAbsent, which is legitimate for a prebuilt metallib.
+SidecarStatus parse_abi_sidecar(const std::string& metallib_path, std::vector<SidecarKernel>* kernels,
+                                std::string* why = nullptr) {
     kernels->clear();
+    const auto invalid = [&](const std::string& reason) {
+        if (why != nullptr) *why = reason;
+        return SidecarStatus::kInvalid;
+    };
     const std::filesystem::path abi_path = metallib_path + ".cumetal-abi";
-    std::vector<std::string> tokens;
-    {
-        std::ifstream abi(abi_path);
-        std::string header;
-        if (!abi || !std::getline(abi, header) ||
-            (header != "CUMETAL_ABI_V1" && header != "CUMETAL_ABI_V2")) {
-            return false;
-        }
-        for (std::string token; abi >> token;) {
-            if (tokens.size() >= 4096) {
-                return false;
-            }
-            tokens.push_back(std::move(token));
-        }
+    std::error_code ec;
+    if (!std::filesystem::exists(abi_path, ec)) {
+        return ec ? invalid("cannot be examined: " + ec.message()) : SidecarStatus::kAbsent;
     }
+    const std::uintmax_t file_bytes = std::filesystem::file_size(abi_path, ec);
+    if (ec) return invalid("cannot be examined: " + ec.message());
+    if (file_bytes > kMaxSidecarBytes) {
+        return invalid("is " + std::to_string(file_bytes) + " bytes, over the " +
+                       std::to_string(kMaxSidecarBytes) + " that the driver reads");
+    }
+    std::ifstream abi(abi_path, std::ios::binary);
+    std::string header;
+    if (!abi || !std::getline(abi, header)) return invalid("cannot be read");
+    if (header != "CUMETAL_ABI_V1" && header != "CUMETAL_ABI_V2") return invalid("has an unknown header");
 
-    for (std::size_t i = 0; i + 1 < tokens.size();) {
-        if (tokens[i] != "kernel") return false;
+    const auto nibble = [](char value) -> int {
+        if (value >= '0' && value <= '9') return value - '0';
+        if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+        if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+        return -1;
+    };
+    SidecarTokens tokens(abi);
+    std::vector<SidecarKernel> parsed;
+    std::string token;
+    while (tokens.next(&token)) {
+        if (token != "kernel") return invalid("expected 'kernel', found '" + token + "'");
         SidecarKernel kernel;
-        kernel.name = tokens[i + 1];
-        i += 2;
+        if (!tokens.next(&kernel.name)) return invalid("ends after 'kernel'");
+        const auto bad = [&](const std::string& what) {
+            return invalid("kernel '" + kernel.name + "': " + what);
+        };
 
-        bool valid = true;
-        for (; i < tokens.size() && tokens[i] != "kernel";) {
-            if (tokens[i] == "shared") {
+        std::string keyword;
+        while (tokens.peek(&keyword) && keyword != "kernel") {
+            tokens.next(&keyword);
+            if (keyword == "shared") {
+                std::string value;
                 unsigned long long shared_bytes = 0;
-                if (i + 1 >= tokens.size() ||
-                    !parse_unsigned(tokens[i + 1], 16ull * 1024ull * 1024ull, &shared_bytes)) {
-                    valid = false;
-                    break;
+                if (!tokens.next(&value) || !parse_unsigned(value, 16ull * 1024ull * 1024ull, &shared_bytes)) {
+                    return bad("invalid 'shared' record");
                 }
-                i += 2;
                 continue;
             }
-            if (tokens[i] == "global") {
+            if (keyword == "global") {
                 // global <name> <size> <alignment> <hex-initializer|->
+                std::string name, size_text, alignment_text, encoded;
                 unsigned long long size = 0;
                 unsigned long long alignment = 0;
-                if (i + 4 >= tokens.size() ||
-                    !parse_unsigned(tokens[i + 2], 64ull * 1024ull, &size) || size == 0 ||
-                    !parse_unsigned(tokens[i + 3], 256, &alignment) || alignment == 0) {
-                    valid = false;
-                    break;
+                if (!tokens.next(&name) || !tokens.next(&size_text) || !tokens.next(&alignment_text) ||
+                    !tokens.next(&encoded)) {
+                    return bad("truncated 'global' record");
+                }
+                if (!parse_unsigned(size_text, 64ull * 1024ull, &size) || size == 0 ||
+                    !parse_unsigned(alignment_text, 256, &alignment) || alignment == 0) {
+                    return bad("global '" + name + "' has a size outside 1..65536 or an alignment outside 1..256");
+                }
+                if (kernel.info.size() + kernel.globals.size() >= kMaxKernelBindings) {
+                    return bad("binds more than 31 buffers");
                 }
                 DriverGlobalSymbol symbol{
-                    .name = tokens[i + 1],
+                    .name = std::move(name),
                     .size = static_cast<std::uint32_t>(size),
                     .alignment = static_cast<std::uint32_t>(alignment),
                 };
-                const std::string& encoded = tokens[i + 4];
                 if (encoded != "-") {
                     if (encoded.size() != size * 2) {
-                        valid = false;
-                        break;
+                        return bad("global '" + symbol.name + "' has an initializer that does not fill its " +
+                                   size_text + " bytes");
                     }
-                    const auto nibble = [](char value) -> int {
-                        if (value >= '0' && value <= '9') return value - '0';
-                        if (value >= 'a' && value <= 'f') return value - 'a' + 10;
-                        if (value >= 'A' && value <= 'F') return value - 'A' + 10;
-                        return -1;
-                    };
                     symbol.initializer.reserve(size);
                     for (std::size_t byte = 0; byte < encoded.size(); byte += 2) {
                         const int high = nibble(encoded[byte]);
                         const int low = nibble(encoded[byte + 1]);
                         if (high < 0 || low < 0) {
-                            valid = false;
-                            break;
+                            return bad("global '" + symbol.name + "' has a non-hexadecimal initializer");
                         }
-                        symbol.initializer.push_back(
-                            static_cast<std::uint8_t>((high << 4) | low));
+                        symbol.initializer.push_back(static_cast<std::uint8_t>((high << 4) | low));
                     }
-                    if (!valid) break;
                 }
                 kernel.globals.push_back(std::move(symbol));
-                i += 5;
                 continue;
             }
+            std::string kind, size_text;
             unsigned long long size = 0;
-            if (tokens[i] != "arg" || i + 2 >= tokens.size() ||
-                (tokens[i + 1] != "buffer" && tokens[i + 1] != "bytes") ||
-                !parse_unsigned(tokens[i + 2], 4096, &size) || size == 0 ||
-                kernel.info.size() >= 31) {
-                valid = false;
-                break;
+            if (keyword != "arg" || !tokens.next(&kind) || !tokens.next(&size_text) ||
+                (kind != "buffer" && kind != "bytes") || !parse_unsigned(size_text, 4096, &size) || size == 0) {
+                return bad("invalid record '" + keyword + "'");
+            }
+            if (kernel.info.size() + kernel.globals.size() >= kMaxKernelBindings) {
+                return bad("binds more than 31 buffers");
             }
             kernel.info.push_back(cumetalKernelArgInfo_t{
-                .kind = tokens[i + 1] == "buffer" ? CUMETAL_ARG_BUFFER : CUMETAL_ARG_BYTES,
+                .kind = kind == "buffer" ? CUMETAL_ARG_BUFFER : CUMETAL_ARG_BYTES,
                 .size_bytes = static_cast<std::uint32_t>(size),
             });
-            i += 3;
         }
-        if (!valid) return false;
-        kernels->push_back(std::move(kernel));
+        parsed.push_back(std::move(kernel));
     }
-    return true;
+    *kernels = std::move(parsed);
+    return SidecarStatus::kValid;
 }
 
 void load_function_argument_count(CUfunc_st* function) {
     if (function == nullptr || function->module == nullptr) {
         return;
     }
-    // Blocks are read by seeking the one naming this function. Anything
-    // malformed is abandoned in favour of the scan below, which is correct,
-    // just slower and noisier.
+    // The block naming this function is authoritative, also for a kernel with no explicit arguments: its count is
+    // known to be zero, and its hidden global buffers are in the block. A sidecar that is absent is a prebuilt
+    // metallib, which the scan below handles. One that is present but invalid says so once, and the scan below,
+    // which is correct, just slower and noisier, is all that is left for it.
     std::vector<SidecarKernel> kernels;
-    parse_abi_sidecar(function->metallib_path, &kernels);
+    std::string why;
+    if (parse_abi_sidecar(function->metallib_path, &kernels, &why) == SidecarStatus::kInvalid) {
+        cumetal::warn_once("driver_invalid_abi_sidecar",
+                           "the ABI sidecar of " + function->metallib_path + " is invalid: " + why +
+                               "; its kernels are launched without it");
+    }
     for (SidecarKernel& kernel : kernels) {
-        if (kernel.name == function->kernel_name && !kernel.info.empty()) {
+        if (kernel.name == function->kernel_name) {
             function->argument_count = static_cast<std::uint32_t>(kernel.info.size());
             function->has_argument_count = true;
             function->argument_info = std::move(kernel.info);
@@ -651,34 +705,178 @@ bool parse_ptx_image(const void* image, std::string* out_ptx) {
            cumetal::fatbin::ElfPtxStatus::kFound;
 }
 
+// Why the ABI sidecar cannot describe GLOBAL, a promoted device global of KERNEL; empty if it can. The sidecar
+// records 1 to 65536 bytes aligned to at most 256 (the sizes of CUDA's own globals go well beyond that: this is
+// the sidecar's policy), and an initializer is the bytes of the declaration, never anything else.
+std::string sidecar_global_problem(const std::string& kernel, const cumetal::ptx::PromotedGlobal& global) {
+    const std::string what = "kernel '" + kernel + "': device global '" + global.name + "'";
+    if (global.size == 0 || global.size > 64u * 1024u || global.alignment == 0 || global.alignment > 256u) {
+        return what + " has size " + std::to_string(global.size) + " and alignment " +
+               std::to_string(global.alignment) +
+               "; the module's ABI metadata describes 1 to 65536 bytes aligned to at most 256";
+    }
+    if (!global.initializer.empty() && global.initializer.size() != global.size) {
+        return what + " has an initializer of " + std::to_string(global.initializer.size()) + " bytes for " +
+               std::to_string(global.size) + " bytes of storage";
+    }
+    return {};
+}
+
 // An xcrun-built metallib carries no kernel.arg_count metadata, so both
 // driver JIT paths write the ABI sidecar the driver reads for exact argument
 // counts and static shared sizes. Without it cuLaunchKernel falls back to
 // scanning kernelParams for a NULL terminator CUDA never promises, which can
 // walk off the caller's array (#222).
-bool write_driver_abi_sidecar(const cumetal::ptx::ModuleInfo& module, const std::string& ptx,
-                              const std::filesystem::path& metallib,
-                              const std::string& only_entry = {}) {
+//
+// The sidecar is metadata that a launch cannot do without once a kernel binds a
+// device global, so it is never published unless the driver's own reader reads
+// back exactly what was meant: a global it cannot describe, a record the reader
+// would refuse, or more than the reader's budget is kUnsupported (with the
+// reason in WHY), not a file that later parses as "no globals".
+enum class SidecarWrite {
+    kOk,
+    kUnsupported,  // the module's ABI cannot be described in a sidecar
+    kIoError,      // the file could not be written
+};
+
+bool same_sidecar_kernels(const std::vector<SidecarKernel>& a, const std::vector<SidecarKernel>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t k = 0; k < a.size(); ++k) {
+        if (a[k].name != b[k].name || a[k].info.size() != b[k].info.size() ||
+            a[k].globals.size() != b[k].globals.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a[k].info.size(); ++i) {
+            if (a[k].info[i].kind != b[k].info[i].kind || a[k].info[i].size_bytes != b[k].info[i].size_bytes) {
+                return false;
+            }
+        }
+        for (std::size_t i = 0; i < a[k].globals.size(); ++i) {
+            const DriverGlobalSymbol& x = a[k].globals[i];
+            const DriverGlobalSymbol& y = b[k].globals[i];
+            if (x.name != y.name || x.size != y.size || x.alignment != y.alignment ||
+                x.initializer != y.initializer) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+SidecarWrite write_driver_abi_sidecar(const cumetal::ptx::ModuleInfo& module, const std::string& ptx,
+                                      const std::filesystem::path& metallib, const std::string& only_entry,
+                                      const std::vector<std::vector<cumetal::ptx::PromotedGlobal>>* entry_globals,
+                                      std::string* why) {
+    const auto unsupported = [&](const std::string& reason) {
+        *why = reason;
+        return SidecarWrite::kUnsupported;
+    };
     std::string sidecar = "CUMETAL_ABI_V2\n";
-    for (const auto& entry : module.entries) {
+    std::vector<SidecarKernel> expected;
+    for (std::size_t entry_index = 0; entry_index < module.entries.size(); ++entry_index) {
+        const auto& entry = module.entries[entry_index];
         if (!only_entry.empty() && entry.name != only_entry) continue;
+        SidecarKernel kernel;
+        kernel.name = entry.name;
         sidecar += "kernel " + entry.name + "\n";
         sidecar += "shared " +
                    std::to_string(cumetal::ptx::compute_static_shared_bytes(ptx, entry.name)) +
                    "\n";
         for (const auto& param : entry.params) {
-            sidecar += param.is_pointer
-                           ? "arg buffer 8\n"
-                           : "arg bytes " +
-                                 std::to_string(param.byte_size == 0 ? std::size_t{8}
-                                                                     : param.byte_size) +
-                                 "\n";
+            const std::size_t bytes = param.byte_size == 0 ? std::size_t{8} : param.byte_size;
+            sidecar += param.is_pointer ? "arg buffer 8\n" : "arg bytes " + std::to_string(bytes) + "\n";
+            kernel.info.push_back(cumetalKernelArgInfo_t{
+                .kind = param.is_pointer ? CUMETAL_ARG_BUFFER : CUMETAL_ARG_BYTES,
+                .size_bytes = static_cast<std::uint32_t>(param.is_pointer ? 8 : bytes),
+            });
         }
+        // global <name> <size> <alignment> <hex-initializer|->, in hidden-buffer binding order
+        // (omp-examples patch: OpenMP `declare target` variables need cuModuleGetGlobal on raw PTX)
+        if (entry_globals != nullptr && entry_index < entry_globals->size()) {
+            for (const cumetal::ptx::PromotedGlobal& global : (*entry_globals)[entry_index]) {
+                if (const std::string problem = sidecar_global_problem(entry.name, global); !problem.empty()) {
+                    return unsupported(problem);
+                }
+                sidecar += "global " + global.name + " " + std::to_string(global.size) + " " +
+                           std::to_string(global.alignment) + " ";
+                if (!global.initializer.empty()) {
+                    static constexpr char kHex[] = "0123456789abcdef";
+                    for (const std::uint8_t byte : global.initializer) {
+                        sidecar += kHex[byte >> 4];
+                        sidecar += kHex[byte & 0xF];
+                    }
+                } else {
+                    sidecar += "-";
+                }
+                sidecar += "\n";
+                kernel.globals.push_back(DriverGlobalSymbol{.name = global.name,
+                                                            .size = global.size,
+                                                            .alignment = global.alignment,
+                                                            .initializer = global.initializer});
+            }
+        }
+        expected.push_back(std::move(kernel));
+    }
+    if (sidecar.size() > kMaxSidecarBytes) {
+        return unsupported("the module's ABI metadata is " + std::to_string(sidecar.size()) + " bytes, over the " +
+                           std::to_string(kMaxSidecarBytes) + " that the driver reads");
     }
     const std::vector<std::uint8_t> sidecar_bytes(sidecar.begin(), sidecar.end());
     std::string sidecar_error;
-    return cumetal::common::write_file_bytes(metallib.string() + ".cumetal-abi", sidecar_bytes,
-                                             &sidecar_error);
+    const std::string sidecar_path = metallib.string() + ".cumetal-abi";
+    if (!cumetal::common::write_file_bytes(sidecar_path, sidecar_bytes, &sidecar_error)) {
+        *why = sidecar_error.empty() ? "cannot write " + sidecar_path : sidecar_error;
+        return SidecarWrite::kIoError;
+    }
+    std::vector<SidecarKernel> written;
+    std::string reason;
+    if (parse_abi_sidecar(metallib.string(), &written, &reason) != SidecarStatus::kValid ||
+        !same_sidecar_kernels(expected, written)) {
+        std::error_code ec;
+        std::filesystem::remove(sidecar_path, ec);
+        return unsupported("the module's ABI metadata does not read back as written" +
+                           (reason.empty() ? std::string() : ": " + reason));
+    }
+    return SidecarWrite::kOk;
+}
+
+// Why a PTX module produced no metallib, apart from "this backend declined it", which the next backend may retry.
+// The ABI and I/O flags are terminal: they end the load, and no other backend is tried.
+struct PtxJitFailure {
+    // Apple's offline Metal compiler is not installed, or the typed MSL did not compile
+    // (CUDA_ERROR_JIT_COMPILER_NOT_FOUND). Not terminal: the legacy lowering is still tried, as it always was, and
+    // reports the missing toolchain itself.
+    bool toolchain_missing = false;
+    // The module needs an ABI that its metallib's metadata cannot carry: a device global of a size or alignment the
+    // sidecar cannot describe, a hidden buffer of a lowering that records none, or more metadata than the driver
+    // reads. Another backend would publish a metallib whose launches leave that storage unbound, or a module whose
+    // lookups lose the symbol, so the load fails (CUDA_ERROR_INVALID_PTX). The reason has been printed.
+    bool unsupported_abi = false;
+    // A metallib or sidecar could not be written (CUDA_ERROR_UNKNOWN). The reason has been printed.
+    bool io_error = false;
+
+    [[nodiscard]] bool terminal() const { return unsupported_abi || io_error; }
+};
+
+// Ends the JIT of a module whose ABI cannot be carried, saying why: unlike a backend's refusal, this is the only
+// explanation the caller gets.
+bool refuse_unsupported_abi(PtxJitFailure* failure, const std::string& reason) {
+    std::fprintf(stderr, "cumetal: PTX module cannot be loaded: %s\n", reason.c_str());
+    if (failure != nullptr) failure->unsupported_abi = true;
+    return false;
+}
+
+// Ends the JIT of a module whose sidecar could not be published.
+bool publish_sidecar(SidecarWrite written, const std::string& why, const std::filesystem::path& metallib,
+                     PtxJitFailure* failure) {
+    if (written == SidecarWrite::kOk) return true;
+    std::error_code ec;
+    std::filesystem::remove(metallib, ec);
+    std::filesystem::remove(metallib.string() + ".cumetal-abi", ec);
+    if (written == SidecarWrite::kUnsupported) return refuse_unsupported_abi(failure, why);
+    std::fprintf(stderr, "cumetal: cannot write the ABI metadata of a PTX module: %s\n", why.c_str());
+    if (failure != nullptr) failure->io_error = true;
+    return false;
 }
 
 // Typed-first PTX JIT for the driver path, mirroring the registration
@@ -688,8 +886,7 @@ bool write_driver_abi_sidecar(const cumetal::ptx::ModuleInfo& module, const std:
 // linked into a single metallib; modules whose MSL needs same-TU
 // support files (FP64/libdevice helpers) keep the legacy path, whose
 // FP64 emulation semantics the driver path has always used.
-bool try_typed_ptx_to_temp_metallib(const std::string& ptx, std::string* out_path,
-                                    bool* toolchain_missing) {
+bool try_typed_ptx_to_temp_metallib(const std::string& ptx, std::string* out_path, PtxJitFailure* failure) {
     const char* backend_env = std::getenv("CUMETAL_PTX_BACKEND");
     const std::string backend = backend_env == nullptr ? "" : backend_env;
     if (backend == "legacy") return false;
@@ -716,6 +913,8 @@ bool try_typed_ptx_to_temp_metallib(const std::string& ptx, std::string* out_pat
     options.allow_legacy_fallback = backend != "cumetal-ir";
     options.fp64_mode = std::string(
         cumetal::ptx::fp64_mode_name(cumetal::ptx::fp64_mode_from_env()));
+    // Promoted module globals each entry binds as hidden buffers, in binding order (omp-examples patch).
+    std::vector<std::vector<cumetal::ptx::PromotedGlobal>> entry_globals;
     for (std::size_t i = 0; i < parsed.module.entries.size(); ++i) {
         options.entry_name = parsed.module.entries[i].name;
         const cumetal::ptx::LowerToMetalResult lowered =
@@ -751,6 +950,16 @@ bool try_typed_ptx_to_temp_metallib(const std::string& ptx, std::string* out_pat
             cleanup_metal();
             return false;
         }
+        // A global that the sidecar cannot describe would launch with an unpopulated hidden buffer. Declining is no
+        // help: the legacy lowering gives it a hidden buffer too, and would publish a module that has lost the
+        // symbol. The load fails here, before the module is compiled.
+        for (const cumetal::ptx::PromotedGlobal& global : lowered.promoted_globals) {
+            if (const std::string problem = sidecar_global_problem(options.entry_name, global); !problem.empty()) {
+                cleanup_metal();
+                return refuse_unsupported_abi(failure, problem);
+            }
+        }
+        entry_globals.push_back(lowered.promoted_globals);
         // FP64 and libdevice helpers must share each kernel's translation
         // unit, as on the registration path. Sending such modules to the
         // legacy lowering instead lost every entry but the first (#222).
@@ -841,23 +1050,32 @@ bool try_typed_ptx_to_temp_metallib(const std::string& ptx, std::string* out_pat
             std::fprintf(stderr, "cumetal: %s\n", emitted.error.c_str());
             return false;
         }
-        if (toolchain_missing != nullptr) *toolchain_missing = true;
+        if (failure != nullptr) failure->toolchain_missing = true;
         return false;
     }
     if (emitted.mode_used ==
         cumetal::air_emitter::EmitMode::kExperimentalContainer) {
         std::error_code ec;
         std::filesystem::remove(emitted.output, ec);
-        if (toolchain_missing != nullptr) *toolchain_missing = true;
+        if (failure != nullptr) failure->toolchain_missing = true;
         return false;
     }
-    if (!write_driver_abi_sidecar(parsed.module, ptx, emitted.output)) {
-        std::error_code ec;
-        std::filesystem::remove(emitted.output, ec);
+    std::string why;
+    if (!publish_sidecar(
+            write_driver_abi_sidecar(parsed.module, ptx, emitted.output, {}, &entry_globals, &why), why,
+            emitted.output, failure)) {
         return false;
     }
     *out_path = emitted.output.string();
     return true;
+}
+
+void warn_metal_toolchain_missing() {
+    cumetal::warn_once(
+        "metal-toolchain-missing",
+        "kernel JIT needs Apple's offline Metal compiler (`xcrun metal`), which was "
+        "not found; kernels that require it cannot run. Install Xcode, then run "
+        "`xcodebuild -downloadComponent MetalToolchain`.");
 }
 
 // One PTX entry through the legacy PTX -> LLVM -> AIR lowering, with the
@@ -865,7 +1083,7 @@ bool try_typed_ptx_to_temp_metallib(const std::string& ptx, std::string* out_pat
 bool emit_legacy_entry_metallib(const std::string& ptx,
                                 const cumetal::ptx::LowerToLlvmOptions& lower_opts,
                                 const cumetal::ptx::ModuleInfo& module, std::string* out_path,
-                                bool* toolchain_missing) {
+                                PtxJitFailure* failure) {
     const auto lowered = cumetal::ptx::lower_ptx_to_llvm_ir(ptx, lower_opts);
     if (!lowered.ok || lowered.llvm_ir.empty()) {
         if (cumetal::diag_env_truthy("CUMETAL_DEBUG_ERRORS")) {
@@ -874,6 +1092,24 @@ bool emit_legacy_entry_metallib(const std::string& ptx,
                          lowered.error.empty() ? "empty LLVM IR" : lowered.error.c_str());
         }
         return false;
+    }
+    // This lowering binds each module global the entry uses as a hidden buffer after the explicit arguments, but
+    // its sidecar (the entry's PTX parameter list) records none of them: the driver would launch the kernel with
+    // those buffers unbound, and cuModuleGetGlobal would not find the symbols. Nothing further can run it.
+    if (!lowered.hidden_global_buffers.empty()) {
+        // The typed attempt may have ended on the toolchain, which is then the answer (it is no reason of the
+        // module's): report it as the end of this path does, instead of an ABI that nothing could have used.
+        if (failure != nullptr && failure->toolchain_missing) {
+            warn_metal_toolchain_missing();
+            return false;
+        }
+        const cumetal::ptx::HiddenGlobalBuffer& global = lowered.hidden_global_buffers.front();
+        return refuse_unsupported_abi(
+            failure, "kernel '" + lowered.entry_name + "': device global '" + global.name + "' (" +
+                         std::to_string(global.size_bytes) +
+                         " bytes) needs a module-owned buffer, which only the typed PTX lowering can describe in the "
+                         "module's ABI metadata, and the typed lowering did not accept the module (set "
+                         "CUMETAL_PTX_BACKEND=cumetal-ir for its reason)");
     }
     if (lowered.fp64_libdevice_via_f32) {
         cumetal::warn_fp64_libdevice_via_f32(cumetal::ptx::fp64_mode_name(lower_opts.fp64_mode));
@@ -936,40 +1172,38 @@ bool emit_legacy_entry_metallib(const std::string& ptx,
     if (emitted.mode_used == cumetal::air_emitter::EmitMode::kExperimentalContainer) {
         // A test container without AIR: loading it would succeed and every
         // launch would then fail without naming the cause.
-        cumetal::warn_once(
-            "metal-toolchain-missing",
-            "kernel JIT needs Apple's offline Metal compiler (`xcrun metal`), which was "
-            "not found; kernels that require it cannot run. Install Xcode, then run "
-            "`xcodebuild -downloadComponent MetalToolchain`.");
+        warn_metal_toolchain_missing();
         std::filesystem::remove(emitted.output, ec);
-        *toolchain_missing = true;
+        if (failure != nullptr) failure->toolchain_missing = true;
         return false;
     }
 
     // The legacy lowering keeps the entry's PTX parameter list, so the same
     // sidecar format describes it.
-    if (!write_driver_abi_sidecar(module, ptx, emitted.output, lowered.entry_name)) {
-        std::filesystem::remove(emitted.output, ec);
+    std::string why;
+    if (!publish_sidecar(write_driver_abi_sidecar(module, ptx, emitted.output, lowered.entry_name, nullptr, &why),
+                         why, emitted.output, failure)) {
         return false;
     }
     *out_path = emitted.output.string();
     return true;
 }
 
-bool emit_ptx_to_temp_metallib(const std::string& ptx, std::string* out_path,
-                               bool* toolchain_missing,
+bool emit_ptx_to_temp_metallib(const std::string& ptx, std::string* out_path, PtxJitFailure* failure,
                                std::map<std::string, std::string>* out_entry_metallibs) {
     if (ptx.empty() || out_path == nullptr) {
         return false;
     }
-    if (try_typed_ptx_to_temp_metallib(ptx, out_path, toolchain_missing)) {
+    if (try_typed_ptx_to_temp_metallib(ptx, out_path, failure)) {
         return true;
     }
+    // A terminal failure of the typed attempt (an ABI that no sidecar can carry, a sidecar that cannot be written)
+    // ends the load: the legacy lowering would only publish a module that has lost what the typed one could not keep.
+    // A missing toolchain does not: the legacy lowering is tried as ever, and says so itself.
+    if (failure != nullptr && failure->terminal()) return false;
     const char* backend_env = std::getenv("CUMETAL_PTX_BACKEND");
     if (backend_env != nullptr && std::string(backend_env) == "cumetal-ir") {
-        // Strict typed selection: a typed refusal stays a refusal (the
-        // toolchain flag from the typed attempt, when set, still lets the
-        // caller report JIT_COMPILER_NOT_FOUND accurately).
+        // Strict typed selection: a typed refusal stays a refusal.
         return false;
     }
 
@@ -1011,8 +1245,7 @@ bool emit_ptx_to_temp_metallib(const std::string& ptx, std::string* out_path,
     for (const auto& entry : parsed.module.entries) {
         lower_opts.entry_name = entry.name;
         std::string entry_path;
-        if (!emit_legacy_entry_metallib(ptx, lower_opts, parsed.module, &entry_path,
-                                        toolchain_missing)) {
+        if (!emit_legacy_entry_metallib(ptx, lower_opts, parsed.module, &entry_path, failure)) {
             discard_built();
             return false;
         }
@@ -1972,7 +2205,14 @@ CUresult cuModuleGetGlobal(CUdeviceptr* dptr, size_t* bytes,
     }
     for (const std::string& owner : sidecar_owners) {
         std::vector<SidecarKernel> kernels;
-        parse_abi_sidecar(owner, &kernels);
+        std::string why;
+        // A prebuilt metallib may have no sidecar, and then holds no global. One that has a sidecar the driver
+        // cannot read has globals that it cannot find, which is not the same as there being none.
+        if (parse_abi_sidecar(owner, &kernels, &why) == SidecarStatus::kInvalid) {
+            std::fprintf(stderr, "cumetal: cuModuleGetGlobal cannot read the ABI sidecar of %s: %s\n", owner.c_str(),
+                         why.c_str());
+            return CUDA_ERROR_INVALID_IMAGE;
+        }
         for (const SidecarKernel& kernel : kernels) {
             for (const DriverGlobalSymbol& symbol : kernel.globals) {
                 if (symbol.name == name) return resolve(symbol);
@@ -2087,10 +2327,25 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
                                                   &cache_path, &cache_error)) {
             return CUDA_ERROR_UNKNOWN;
         }
-        // Best effort: without the sidecar the module still loads and the launch
-        // path reports that it is guessing.
-        cumetal::cache::stage_metallib_abi_sidecar(cache_path, parts.sidecar,
-                                                   parts.sidecar_size, &cache_error);
+        // An image without a sidecar still loads and the launch path reports that it is guessing. One that
+        // carries a sidecar must have it staged and readable: the module's globals and argument counts are in it,
+        // and a failed staging would leave whatever file was there before (the metallib's cache entry is shared
+        // by every image of the same bytes) or none at all.
+        if (parts.sidecar_size != 0) {
+            if (!cumetal::cache::stage_metallib_abi_sidecar(cache_path, parts.sidecar, parts.sidecar_size,
+                                                            &cache_error)) {
+                std::fprintf(stderr, "cumetal: cannot stage the ABI sidecar of a module image: %s\n",
+                             cache_error.c_str());
+                return CUDA_ERROR_UNKNOWN;
+            }
+            std::vector<SidecarKernel> kernels;
+            std::string why;
+            if (parse_abi_sidecar(cache_path.string(), &kernels, &why) != SidecarStatus::kValid) {
+                std::fprintf(stderr, "cumetal: the ABI sidecar of a module image is invalid: %s\n",
+                             why.empty() ? "it is missing" : why.c_str());
+                return CUDA_ERROR_INVALID_IMAGE;
+            }
+        }
         return create_module_from_path(cache_path.string(), /*owns_path=*/false, module);
     }
 
@@ -2098,17 +2353,18 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
     if (parse_ptx_image(image, &ptx_text)) {
         std::string compiled_metallib_path;
         std::map<std::string, std::string> entry_metallibs;
-        bool toolchain_missing = false;
-        if (emit_ptx_to_temp_metallib(ptx_text, &compiled_metallib_path, &toolchain_missing,
-                                      &entry_metallibs)) {
+        PtxJitFailure failure;
+        if (emit_ptx_to_temp_metallib(ptx_text, &compiled_metallib_path, &failure, &entry_metallibs)) {
             const CUresult load_status =
                 create_module_from_path(compiled_metallib_path, /*owns_path=*/true, module);
             if (load_status != CUDA_SUCCESS) {
                 std::error_code ec;
                 std::filesystem::remove(compiled_metallib_path, ec);
+                std::filesystem::remove(compiled_metallib_path + ".cumetal-abi", ec);
                 for (const auto& [name, path] : entry_metallibs) {
                     (void)name;
                     std::filesystem::remove(path, ec);
+                    std::filesystem::remove(path + ".cumetal-abi", ec);
                 }
                 return load_status;
             }
@@ -2121,9 +2377,12 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
             }
             return load_status;
         }
-        if (toolchain_missing) {
+        if (failure.toolchain_missing) {
             return CUDA_ERROR_JIT_COMPILER_NOT_FOUND;
         }
+        // The reason was printed where it was found: this is no compile failure of the module's code.
+        if (failure.unsupported_abi) return CUDA_ERROR_INVALID_PTX;
+        if (failure.io_error) return CUDA_ERROR_UNKNOWN;
         // The image is PTX, so no metallib parse below can accept it; CUDA
         // reports a PTX module the JIT cannot compile as CUDA_ERROR_INVALID_PTX.
         // Strict typed selection has already printed the typed reason.

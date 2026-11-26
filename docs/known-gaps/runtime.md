@@ -301,7 +301,21 @@ such as `libcudadevrt.a` returns `CUDA_ERROR_NOT_SUPPORTED`.
 `cuModuleLoadData` accepts PTX text that opens with `//` or `/* */` comments,
 as NVRTC, nvcc and Clang output all do. `cuModuleGetGlobal` finds any global
 recorded in the module's ABI sidecar, whether or not a kernel that uses it has
-been looked up yet.
+been looked up yet. A global that no kernel of the module uses has no record,
+and is `CUDA_ERROR_NOT_FOUND`.
+
+The sidecar describes a module global of 1 to 65,536 bytes aligned to at most
+256, with the bytes that the PTX declared for it (the typed importer's decoded
+initializer; no declaration is parsed a second time, and one with none is
+zero-initialized). Raw PTX with a global outside those limits fails
+`cuModuleLoadData` with `CUDA_ERROR_INVALID_PTX` and a message that names the
+kernel and the global, as does a module that only the legacy PTX lowering
+accepts and whose kernels use a global (it binds the global as a hidden buffer
+that its sidecar does not record). The driver reads a sidecar of up to 64 MiB
+and validates all of it: a packed module image whose sidecar is malformed or
+cannot be staged fails to load, and `cuModuleGetGlobal` answers
+`CUDA_ERROR_INVALID_IMAGE` for a sidecar it cannot read, but
+`CUDA_ERROR_NOT_FOUND` for a prebuilt metallib that has none.
 
 `cudaFuncGetAttributes.numRegs` is a positive virtual occupancy cost derived
 from that register budget and the Metal pipeline's actual thread limit. It

@@ -173,18 +173,22 @@ std::string build_ir_abi_sidecar(const cumetal::ir::Module& module,
                 usable = false;
                 break;
             }
-            std::vector<std::uint8_t> initializer;
-            for (const auto& symbol : module.external_symbols) {
-                if (symbol.name == name) initializer = symbol.initializer;
+            // The importer's decoded bytes; a global with none was declared without an initializer. Nothing
+            // parses the PTX text a second time, and bytes that do not fill the binding are not zeros.
+            const std::vector<std::uint8_t>* declared =
+                cumetal::ir::find_global_initializer(module, name);
+            if (declared != nullptr && declared->size() != binding->size) {
+                std::cerr << "cumetalc: kernel ABI omitted for '" << function.name
+                          << "': device global '" << name << "' has an initializer of " << declared->size()
+                          << " bytes for a binding of " << binding->size << "\n";
+                usable = false;
+                break;
             }
-            if (initializer.empty() && !ptx_source.empty()) {
-                if (const auto bytes =
-                        cumetal::ptx::find_initialized_global_bytes(ptx_source, name))
-                    initializer = *bytes;
-            }
+            const std::vector<std::uint8_t> initializer =
+                declared != nullptr ? *declared : std::vector<std::uint8_t>{};
             globals += "global " + name + " " + std::to_string(binding->size) + " " +
                        std::to_string(std::max<std::uint32_t>(1, binding->alignment)) + " ";
-            if (initializer.size() == binding->size) {
+            if (!initializer.empty()) {
                 static constexpr char kHex[] = "0123456789abcdef";
                 for (const std::uint8_t byte : initializer) {
                     globals += kHex[byte >> 4];

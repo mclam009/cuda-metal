@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,6 +35,15 @@ enum class MetalLoweringKind {
     kApproximateStub,
 };
 
+// A promoted PTX module global is a hidden Metal buffer the caller never passes. A driver-API module has no
+// registration to own that storage, so the lowering reports each one (in binding order) for the ABI sidecar.
+struct PromotedGlobal {
+    std::string name;
+    std::uint32_t size = 0;
+    std::uint32_t alignment = 1;
+    std::vector<std::uint8_t> initializer;  // empty: zero-initialized
+};
+
 struct LowerToMetalResult {
     bool ok = false;
     bool matched = false;
@@ -51,6 +61,8 @@ struct LowerToMetalResult {
     std::vector<std::string> printf_formats;
     bool uses_device_heap = false;
     bool uses_device_launch_queue = false;
+    // Typed backend only: module globals the kernel reads or writes, in hidden-buffer binding order.
+    std::vector<PromotedGlobal> promoted_globals;
     // A double libdevice call was evaluated in binary32 (see LowerToLlvmResult).
     bool fp64_libdevice_via_f32 = false;
     std::vector<std::string> warnings;

@@ -8322,6 +8322,12 @@ struct Importer {
                         nullptr,
                         "CUDA device global conflicts with reserved Metal bindings");
                 }
+                // The binding descriptor holds 32 bits: a larger size would wrap into a small, valid-looking one.
+                if (symbol.byte_size > std::numeric_limits<std::uint32_t>::max()) {
+                    return fail(nullptr, "CUDA device global '" + symbol.name + "' of " +
+                                             std::to_string(symbol.byte_size) +
+                                             " bytes is larger than a kernel binding can describe (4 GiB)");
+                }
                 const Type pointer_type =
                     Type::pointer(Type::integer(8), AddressSpace::kDevice);
                 const ValueId value = builder.next_value();
@@ -9516,6 +9522,11 @@ PtxImportResult import_ptx_once(std::string_view ptx, const PtxImportOptions& op
                     .module_private = true,
                     .initializer = effective.bytes,
                 });
+            } else {
+                // A visible global keeps no external-symbol record (registration owns its host shadow), but a
+                // driver-API module has none, so its decoded bytes travel with the module: the driver seeds the
+                // storage from them, and no second parser has to guess what the declaration said.
+                importer.result.module.ptx_global_initializers[array.name] = effective.bytes;
             }
             // Ordinary initialized `.global` storage is mutable and must not
             // be embedded as a Metal constant. Give it the same hidden buffer

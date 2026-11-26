@@ -399,9 +399,25 @@ struct Module {
     std::vector<GlobalConstant> global_constants;
     std::vector<GlobalThreadgroup> global_threadgroups;
     std::vector<ExternalSymbol> external_symbols;
+    // PTX importer only: the decoded initializer of each referenced, writable, initialized `.visible` global,
+    // by symbol name. Such a global is a hidden Metal buffer with no external-symbol record (CUDA registers
+    // it by host shadow, and the native symbol comments and AOT shadows follow external_symbols), so its
+    // bytes would otherwise be lost to a driver-API module, which must seed the storage itself. A symbol
+    // that is absent from here and from external_symbols has no initializer: it is zero-initialized.
+    std::unordered_map<std::string, std::vector<std::uint8_t>> ptx_global_initializers;
     std::vector<Function> functions;
     std::unordered_map<std::string, std::string> attributes;
 };
+
+// The initializer that a promoted global of MODULE was declared with, or nullptr if it was declared without one.
+[[nodiscard]] inline const std::vector<std::uint8_t>* find_global_initializer(const Module& module,
+                                                                              std::string_view name) {
+    for (const ExternalSymbol& symbol : module.external_symbols) {
+        if (symbol.name == name && !symbol.initializer.empty()) return &symbol.initializer;
+    }
+    const auto found = module.ptx_global_initializers.find(std::string(name));
+    return found == module.ptx_global_initializers.end() ? nullptr : &found->second;
+}
 
 struct Diagnostic {
     SourceLocation location;
