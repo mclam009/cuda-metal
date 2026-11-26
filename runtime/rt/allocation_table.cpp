@@ -90,21 +90,35 @@ bool AllocationTable::resolve(const void* ptr, ResolvedAllocation* resolved) con
     // resolve pointers into the same allocation. Valid only for the exact
     // table generation it was filled under; any insert/erase/clear bumps
     // the generation and invalidates it without taking the lock.
+    //
+    // It does not own the buffer. An owning cache would keep the buffer of a
+    // freed allocation alive on every thread that last resolved into it until
+    // that thread resolves something else, and an idle worker thread of a
+    // parallel copy never does: the device memory would stay allocated after
+    // cudaFree. The caller owns what it is handed (ResolvedAllocation); a
+    // hit takes a new reference from the weak one, and falls back to the
+    // locked lookup if the buffer is gone.
     struct MruCache {
         const AllocationTable* table = nullptr;
         std::uint64_t generation = 0;
         std::uintptr_t base = 0;
         std::uintptr_t end = 0;
-        ResolvedAllocation proto;
+        std::weak_ptr<metal_backend::Buffer> buffer;
+        AllocationKind kind = AllocationKind::kDevice;
+        unsigned int host_alloc_flags = 0;
     };
     static thread_local MruCache mru;
     const std::uint64_t generation = generation_.load(std::memory_order_acquire);
     if (mru.table == this && mru.generation == generation && address >= mru.base &&
         address < mru.end) {
-        *resolved = mru.proto;
-        resolved->offset = static_cast<std::size_t>(address - mru.base);
-        resolved->remaining_size = static_cast<std::size_t>(mru.end - address);
-        return true;
+        if (std::shared_ptr<metal_backend::Buffer> buffer = mru.buffer.lock()) {
+            resolved->buffer = std::move(buffer);
+            resolved->offset = static_cast<std::size_t>(address - mru.base);
+            resolved->remaining_size = static_cast<std::size_t>(mru.end - address);
+            resolved->kind = mru.kind;
+            resolved->host_alloc_flags = mru.host_alloc_flags;
+            return true;
+        }
     }
 
     std::shared_lock lock(mutex_);
@@ -132,7 +146,9 @@ bool AllocationTable::resolve(const void* ptr, ResolvedAllocation* resolved) con
         mru.generation = generation;
         mru.base = base;
         mru.end = base + entry.size;
-        mru.proto = *resolved;
+        mru.buffer = entry.buffer;
+        mru.kind = entry.kind;
+        mru.host_alloc_flags = entry.host_alloc_flags;
     }
     return true;
 }
@@ -155,6 +171,28 @@ std::vector<std::pair<std::uintptr_t, std::uintptr_t>> AllocationTable::snapshot
     ranges.reserve(entries_.size());
     for (const auto& [base, entry] : entries_) {
         ranges.emplace_back(base, base + entry.size);
+    }
+    return ranges;
+}
+
+std::vector<std::pair<std::uintptr_t, std::uintptr_t>> AllocationTable::snapshot_relocated_ranges(
+    bool to_device, bool skip_device_kind) const {
+    std::shared_lock lock(mutex_);
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
+    for (const auto& [base, entry] : entries_) {
+        if (entry.buffer == nullptr) continue;
+        // The conditions under which relocate_embedded_device_pointers and
+        // restore_embedded_host_pointers rewrite a word of this entry to a
+        // different value.
+        std::uintptr_t target = 0;
+        if (to_device) {
+            target = entry.buffer->device_address();
+        } else if (!(skip_device_kind && entry.kind == AllocationKind::kDevice)) {
+            target = reinterpret_cast<std::uintptr_t>(entry.buffer->contents());
+        }
+        if (target != 0 && target != base) {
+            ranges.emplace_back(base, base + entry.size);
+        }
     }
     return ranges;
 }

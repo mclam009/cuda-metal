@@ -2,8 +2,10 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -181,6 +183,44 @@ int main() {
                     "shifted device address is identity (host)")) {
             return 1;
         }
+
+        // The ranges a copy scans: only the entries whose words it rewrites.
+        if (!expect(identity_table.snapshot_relocated_ranges(true, false).empty() &&
+                        identity_table.snapshot_relocated_ranges(false, false).empty(),
+                    "host==device allocation needs no relocation scan")) {
+            return 1;
+        }
+        const auto shifted_to_device = shifted_table.snapshot_relocated_ranges(true, false);
+        if (!expect(shifted_to_device.size() == 1 &&
+                        shifted_to_device[0].first == reinterpret_cast<std::uintptr_t>(&mem[0]) &&
+                        shifted_to_device[0].second ==
+                            reinterpret_cast<std::uintptr_t>(&mem[0]) + sizeof(mem),
+                    "shifted device address is scanned (device)")) {
+            return 1;
+        }
+        if (!expect(shifted_table.snapshot_relocated_ranges(false, false).empty(),
+                    "shifted device address is not scanned (host)")) {
+            return 1;
+        }
+        // An entry at the device address (as with CUMETAL_USE_METAL_DEVICE_ADDRESSES):
+        // restored to the host mapping, unless device allocations are skipped.
+        cumetal::rt::AllocationTable device_base_table;
+        const std::uintptr_t device_address = reinterpret_cast<std::uintptr_t>(&mem[0]) + 0x100000;
+        if (!expect(device_base_table.insert(reinterpret_cast<void*>(device_address), sizeof(mem),
+                                             cumetal::rt::AllocationKind::kDevice, 0,
+                                             shifted_buffer, &error),
+                    "insert allocation at its device address")) {
+            return 1;
+        }
+        if (!expect(device_base_table.snapshot_relocated_ranges(true, false).empty(),
+                    "device-address entry is not scanned (device)")) {
+            return 1;
+        }
+        if (!expect(device_base_table.snapshot_relocated_ranges(false, false).size() == 1 &&
+                        device_base_table.snapshot_relocated_ranges(false, true).empty(),
+                    "device-address entry is scanned (host) unless device kind is skipped")) {
+            return 1;
+        }
     }
 
     // MRU cache must not serve stale results across erase + reinsert.
@@ -222,6 +262,79 @@ int main() {
                         mru_resolved.kind == cumetal::rt::AllocationKind::kHost,
                     "MRU sees reinserted kind, not stale cache")) {
             return 1;
+        }
+    }
+
+    // The MRU cache must not own a buffer: erasing an allocation (or clearing the table) frees it as soon as
+    // the last real owner lets go, also when a thread that resolved into it is still alive and idle, as a
+    // worker of a parallel copy is.
+    {
+        std::uintptr_t mem[64]{};
+        void* inner = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(&mem[0]) + 32);
+        for (const int mode : {0, 1, 2}) {  // erase the base, erase through an alias, clear the table
+            const char* what = mode == 0 ? "erase" : mode == 1 ? "alias erase" : "clear";
+            cumetal::rt::AllocationTable life_table;
+            auto owned = std::make_shared<FakeBuffer>(&mem[0], sizeof(mem));
+            const std::weak_ptr<cumetal::metal_backend::Buffer> witness = owned;
+            if (!expect(life_table.insert(&mem[0], 32, cumetal::rt::AllocationKind::kDevice, 0, owned, &error) &&
+                            life_table.insert(&mem[4], sizeof(mem) - 32, cumetal::rt::AllocationKind::kDevice, 0,
+                                              owned, &error, /*alias=*/true),
+                        "insert lifetime allocation")) {
+                return 1;
+            }
+            owned.reset();  // the table owns the buffer now
+
+            cumetal::rt::AllocationTable::ResolvedAllocation seen;
+            if (!expect(life_table.resolve(inner, &seen) && life_table.resolve(inner, &seen) &&
+                            seen.buffer != nullptr && seen.offset == 0,
+                        "resolve fills and hits the MRU cache")) {
+                return 1;
+            }
+            // Another thread resolves into the allocation and stays alive, idle, until released.
+            std::promise<void> resolved_there;
+            std::promise<void> release;
+            std::shared_future<void> release_future = release.get_future().share();
+            std::thread idle([&] {
+                cumetal::rt::AllocationTable::ResolvedAllocation there;
+                (void)life_table.resolve(inner, &there);
+                (void)life_table.resolve(inner, &there);  // a cache hit
+                there = {};  // it keeps nothing of its own
+                resolved_there.set_value();
+                release_future.wait();
+            });
+            resolved_there.get_future().wait();
+
+            // Erasing either entry removes both: they share the buffer.
+            if (mode == 0) {
+                if (!expect(life_table.erase(&mem[0]), "erase the allocation")) {
+                    release.set_value();
+                    idle.join();
+                    return 1;
+                }
+            } else if (mode == 1) {
+                if (!expect(life_table.erase(&mem[4]), "erase through the alias")) {
+                    release.set_value();
+                    idle.join();
+                    return 1;
+                }
+            } else {
+                life_table.clear();
+            }
+            // The caller's own result is the one owner left, and keeps the buffer alive.
+            if (!expect(!witness.expired(), (std::string("a resolved result keeps its buffer alive after ") + what)
+                                                .c_str())) {
+                release.set_value();
+                idle.join();
+                return 1;
+            }
+            seen = {};
+            const bool freed = witness.expired();
+            release.set_value();
+            idle.join();
+            if (!expect(freed, (std::string("the last owner frees the buffer after ") + what +
+                                " although another thread resolved into it").c_str())) {
+                return 1;
+            }
         }
     }
 

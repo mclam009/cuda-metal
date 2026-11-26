@@ -4592,6 +4592,55 @@ if(CUMETAL_ENABLE_CUDA_REGISTRATION)
     )
     set_tests_properties(functional_cumetalc_pinned_pointer_copies_device_addresses
         PROPERTIES SKIP_RETURN_CODE 77)
+    # The same for copies from and to pageable memory that are large enough to
+    # be split over the cores.
+    add_test(
+        NAME functional_cumetalc_large_pointer_copies
+        COMMAND bash
+                ${CMAKE_CURRENT_SOURCE_DIR}/run_cumetalc_link_executable.sh
+                $<TARGET_FILE:cumetalc>
+                ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/large_pointer_copies.cu
+                ${CMAKE_CURRENT_BINARY_DIR}/cumetalc_large_pointer_copies
+                "--expect-output=PASS: embedded pointers survive large copies"
+    )
+    set_tests_properties(functional_cumetalc_large_pointer_copies
+        PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(
+        NAME functional_cumetalc_large_pointer_copies_device_addresses
+        COMMAND ${CMAKE_COMMAND} -E env CUMETAL_USE_METAL_DEVICE_ADDRESSES=1
+                bash
+                ${CMAKE_CURRENT_SOURCE_DIR}/run_cumetalc_link_executable.sh
+                $<TARGET_FILE:cumetalc>
+                ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/large_pointer_copies.cu
+                ${CMAKE_CURRENT_BINARY_DIR}/cumetalc_large_pointer_copies_device_addresses
+                "--expect-output=PASS: embedded pointers survive large copies"
+    )
+    set_tests_properties(functional_cumetalc_large_pointer_copies_device_addresses
+        PROPERTIES SKIP_RETURN_CODE 77)
+    # Copies of fewer bytes than a pointer copy exactly their bytes and skip the
+    # pointer rewrite (and its walk of the allocation table); pointer-sized
+    # copies still translate.
+    add_executable(cumetal_runtime_small_copy_test runtime_small_copy_test.cpp)
+    target_link_libraries(cumetal_runtime_small_copy_test PRIVATE cumetal_runtime)
+    target_compile_features(cumetal_runtime_small_copy_test PRIVATE cxx_std_20)
+    target_compile_options(cumetal_runtime_small_copy_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(
+        NAME functional_runtime_small_copy
+        COMMAND $<TARGET_FILE:cumetal_runtime_small_copy_test>
+    )
+    set_tests_properties(functional_runtime_small_copy PROPERTIES
+        SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "PASS: small copies"
+        FAIL_REGULAR_EXPRESSION "FAIL:")
+    add_test(
+        NAME functional_runtime_small_copy_device_addresses
+        COMMAND $<TARGET_FILE:cumetal_runtime_small_copy_test>
+    )
+    set_tests_properties(functional_runtime_small_copy_device_addresses PROPERTIES
+        SKIP_RETURN_CODE 77
+        ENVIRONMENT "CUMETAL_USE_METAL_DEVICE_ADDRESSES=1"
+        PASS_REGULAR_EXPRESSION "PASS: small copies"
+        FAIL_REGULAR_EXPRESSION "FAIL:")
 
 
     # #222: an FP64 kernel does not send an FP32 kernel of the same module
