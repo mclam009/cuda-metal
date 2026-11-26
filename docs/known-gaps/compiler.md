@@ -113,7 +113,7 @@ With CUDA Clang 21-23, the reviewed production-metallib matrix is:
 | Frontend | Legacy | Typed CuMetal IR |
 | --- | ---: | ---: |
 | direct `.cu` | 0/58 | **58/58** |
-| PTX / `--cuda-device` | **50/58** | **57/58** |
+| PTX / `--cuda-device` | **49/58** | **57/58** |
 
 The manifest is `tests/cuda_projects/backend_matrix_manifest.txt`; the CTest
 gate is `conformance_compiler_backend_matrix`. Counts are compilation evidence,

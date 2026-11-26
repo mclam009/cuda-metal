@@ -115,20 +115,19 @@ int main() {
     // NUL -- what a caller dropping one trailing byte of the image produced --
     // has the right length and must still be rewritten.
     const std::string sidecar = "CUMETAL_ABI_V2\nkernel k\nshared 0\narg bytes 32\n";
-    if (!cumetal::cache::stage_metallib_abi_sidecar(staged_a, sidecar.data(), sidecar.size(),
-                                                    &error)) {
-        std::fprintf(stderr, "FAIL: stage_metallib_abi_sidecar failed: %s\n", error.c_str());
+    std::filesystem::path packed;
+    if (!cumetal::cache::stage_metallib_bytes(bytes.data(), bytes.size(), &packed, &error, sidecar)) {
+        std::fprintf(stderr, "FAIL: staging packed image failed: %s\n", error.c_str());
         return 1;
     }
-    const std::filesystem::path sidecar_path = staged_a.string() + ".cumetal-abi";
+    const std::filesystem::path sidecar_path = packed.string() + ".cumetal-abi";
     {
         std::string damaged = sidecar;
         damaged.back() = '\0';
         std::ofstream damage(sidecar_path, std::ios::binary | std::ios::trunc);
         damage.write(damaged.data(), static_cast<std::streamsize>(damaged.size()));
     }
-    if (!cumetal::cache::stage_metallib_abi_sidecar(staged_a, sidecar.data(), sidecar.size(),
-                                                    &error) ||
+    if (!cumetal::cache::stage_metallib_bytes(bytes.data(), bytes.size(), &packed, &error, sidecar) ||
         !read_bytes(sidecar_path, &roundtrip) ||
         std::string(roundtrip.begin(), roundtrip.end()) != sidecar) {
         std::fprintf(stderr, "FAIL: a same-size damaged sidecar was kept\n");

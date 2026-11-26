@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace cumetal::cache {
 
@@ -25,20 +26,13 @@ std::filesystem::path cache_base_dir();
 // (step 2 above), whether or not it exists. Empty if the image path is unknown.
 std::filesystem::path bundled_cache_dir();
 
+// Stage code and its validated ABI under a single content-addressed identity.
+// Bare images never share the path of a packed image or its sidecar.
 bool stage_metallib_bytes(const void* image,
                           std::size_t size,
                           std::filesystem::path* out_path,
-                          std::string* error_message);
-
-// Publishes a `.cumetal-abi` sidecar beside a metallib already staged by
-// stage_metallib_bytes.
-//
-// The sidecar records each kernel argument's kind and size, and cuLaunchKernel
-// needs it to bind arguments without guessing an argument count.
-bool stage_metallib_abi_sidecar(const std::filesystem::path& metallib_path,
-                                const void* sidecar,
-                                std::size_t size,
-                                std::string* error_message);
+                          std::string* error_message,
+                          std::string_view sidecar = {});
 
 // A metallib and its ABI sidecar carried together as one byte image.
 //

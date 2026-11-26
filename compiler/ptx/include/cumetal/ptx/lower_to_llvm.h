@@ -69,6 +69,13 @@ struct LowerToLlvmOptions {
     Fp64Mode fp64_mode = Fp64Mode::kNative;
 };
 
+// A writable module global that the entry references: the lowering appends it to the kernel's parameters as a
+// hidden `i8 addrspace(1)*` buffer that the caller never passes.
+struct HiddenGlobalBuffer {
+    std::string name;
+    std::size_t size_bytes = 0;
+};
+
 struct LowerToLlvmResult {
     bool ok = false;
     // The kernel performs a 64-bit atomic, which Metal has no instruction for.
@@ -93,6 +100,10 @@ struct LowerToLlvmResult {
     // A double libdevice call (exp, log, pow, trig, ...) has no binary64
     // implementation and was evaluated in binary32, under every FP64 mode.
     bool fp64_libdevice_via_f32 = false;
+    // The module globals bound as hidden parameters, in parameter order. Registration supplies their storage; a
+    // driver-API module can only run the entry if its ABI sidecar describes each one, which this lowering's
+    // does not, so the driver refuses an entry that has any.
+    std::vector<HiddenGlobalBuffer> hidden_global_buffers;
     std::vector<std::string> warnings;
     std::string error;
 };

@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <iomanip>
 #include <map>
 #include <sstream>
@@ -1528,6 +1529,11 @@ struct Importer {
             state->external_globals[info.global] = {
                 .base = base, .byte_offset = info.constant ? info.constant_offset : 0};
             if (!state->output.is_kernel) continue;
+            if (!info.constant && info.byte_size > std::numeric_limits<std::uint32_t>::max()) {
+                return fail(nullptr, "CUDA device global '" + info.global->getName().str() + "' of " +
+                                     std::to_string(info.byte_size) + " bytes is larger than a kernel binding "
+                                     "can describe");
+            }
             const std::uint32_t logical_index =
                 static_cast<std::uint32_t>(state->output.kernel_abi->arguments.size());
             const std::string hidden_role =

@@ -130,9 +130,18 @@ std::string build_ptx_abi_sidecar(std::string_view ptx_source,
 // terminator that CUDA never promises, walked off the end of the array, and
 // segfaulted. The imported IR already carries the kernel's real ABI, so derive
 // the sidecar from that instead.
+//
+// A device global that the sidecar cannot describe (the driver and the runtime
+// read 1 to 65536 bytes aligned to at most 256) makes the module's ABI
+// unsupported: the result is empty and UNSUPPORTED names the kernel and the
+// global. Such a record made both readers refuse the whole file, so every
+// kernel of the module lost its argument count and a launch guessed at a NULL
+// terminator; leaving out only the kernel that binds the global would launch
+// it with that storage unbound. The driver's JIT refuses the same PTX.
 std::string build_ir_abi_sidecar(const cumetal::ir::Module& module,
                                  const std::string& requested_entry,
-                                 std::string_view ptx_source = {}) {
+                                 std::string_view ptx_source = {},
+                                 std::string* unsupported = nullptr) {
     std::string text = "CUMETAL_ABI_V2\n";
     std::size_t emitted = 0;
     for (const auto& function : module.functions) {
@@ -173,18 +182,30 @@ std::string build_ir_abi_sidecar(const cumetal::ir::Module& module,
                 usable = false;
                 break;
             }
-            std::vector<std::uint8_t> initializer;
-            for (const auto& symbol : module.external_symbols) {
-                if (symbol.name == name) initializer = symbol.initializer;
+            const std::uint32_t alignment = std::max<std::uint32_t>(1, binding->alignment);
+            if (binding->size > 64u * 1024u || alignment > 256u) {
+                if (unsupported != nullptr) {
+                    *unsupported = "kernel '" + function.name + "': device global '" + name + "' has size " +
+                                   std::to_string(binding->size) + " and alignment " + std::to_string(alignment) +
+                                   "; the module's ABI metadata describes 1 to 65536 bytes aligned to at most 256";
+                }
+                return {};
             }
-            if (initializer.empty() && !ptx_source.empty()) {
-                if (const auto bytes =
-                        cumetal::ptx::find_initialized_global_bytes(ptx_source, name))
-                    initializer = *bytes;
+            // The importer's decoded bytes; a global with none was declared without an initializer. Nothing
+            // parses the PTX text a second time, and bytes that do not fill the binding are not zeros.
+            const std::vector<std::uint8_t>* declared =
+                cumetal::ir::find_global_initializer(module, name);
+            if (declared != nullptr && declared->size() != binding->size) {
+                std::cerr << "cumetalc: kernel ABI omitted for '" << function.name
+                          << "': device global '" << name << "' has an initializer of " << declared->size()
+                          << " bytes for a binding of " << binding->size << "\n";
+                usable = false;
+                break;
             }
-            globals += "global " + name + " " + std::to_string(binding->size) + " " +
-                       std::to_string(std::max<std::uint32_t>(1, binding->alignment)) + " ";
-            if (initializer.size() == binding->size) {
+            const std::vector<std::uint8_t> initializer =
+                declared != nullptr ? *declared : std::vector<std::uint8_t>{};
+            globals += "global " + name + " " + std::to_string(binding->size) + " " + std::to_string(alignment) + " ";
+            if (!initializer.empty()) {
                 static constexpr char kHex[] = "0123456789abcdef";
                 for (const std::uint8_t byte : initializer) {
                     globals += kHex[byte >> 4];
@@ -2477,6 +2498,14 @@ int main(int argc, char** argv) {
         temp_stage_file.clear();
     }
 
+    const auto select_kernel = [&](const cumetal::ir::Module& module) {
+        if (const auto* kernel = cumetal::ir::find_kernel(module, ptx_entry_name)) {
+            options.kernel_name = kernel->name;
+            return true;
+        }
+        std::cerr << "cumetalc failed: typed lowering returned no matching kernel\n";
+        return false;
+    };
     if (input_ext == ".ptx") {
         std::string io_error;
         const std::vector<std::uint8_t> ptx_bytes = cumetal::common::read_file_bytes(options.input, &io_error);
@@ -2530,7 +2559,14 @@ int main(int argc, char** argv) {
             }
             // Imported pointer types define the emitted signature. Parser-only
             // guesses can disagree when producers omit pointer annotations.
-            abi_sidecar = build_ir_abi_sidecar(compiled.gpu_ir, ptx_entry_name, ptx_source);
+            std::string unsupported_abi;
+            abi_sidecar = build_ir_abi_sidecar(compiled.gpu_ir, ptx_entry_name, ptx_source, &unsupported_abi);
+            // A metallib, or MSL, whose sidecar cannot describe a global that it binds is not written.
+            if (!unsupported_abi.empty() &&
+                (emit_stage == EmitStage::kMetallib || emit_stage == EmitStage::kMsl)) {
+                std::cerr << "cumetalc failed: " << unsupported_abi << "\n";
+                return 1;
+            }
             if (emit_stage != EmitStage::kMetallib) {
                 // Runtime-compiled MSL needs the same launch ABI as a metallib.
                 if (!emit_inspection_stage(compiled, emit_stage, options.output,
@@ -2544,6 +2580,7 @@ int main(int argc, char** argv) {
                 std::cout << "wrote " << options.output << "\n";
                 return 0;
             }
+            if (!select_kernel(compiled.gpu_ir)) return 1;
             temp_stage_file = make_temp_path(".metal");
             if (!write_text_output(temp_stage_file, compiled.source, true, &io_error)) {
                 std::cerr << "cumetalc failed: failed to write temporary MSL: "
@@ -2551,7 +2588,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
             options.input = temp_stage_file;
-            options.kernel_name = compiled.gpu_ir.functions.front().name;
             temp_files.push_back(temp_stage_file);
             needs_vf64_support =
                 ptx_source.find(".f64") != std::string::npos ||
@@ -2581,6 +2617,12 @@ int main(int argc, char** argv) {
             if (!lowered_metal.ok) {
                 std::cerr << "cumetalc failed: PTX->Metal lowering failed: "
                           << lowered_metal.error << "\n";
+                return 1;
+            }
+            if (!lowered_metal.promoted_globals.empty()) {
+                std::cerr << "cumetalc failed: kernel '" << lowered_metal.entry_name << "': device global '"
+                          << lowered_metal.promoted_globals.front().name
+                          << "' needs a hidden buffer; compile with --backend=cumetal-ir\n";
                 return 1;
             }
             if (emit_stage == EmitStage::kMsl) {
@@ -2624,6 +2666,12 @@ int main(int argc, char** argv) {
                 if (!lowered.ok) {
                     std::cerr << "cumetalc failed: PTX lowering failed: "
                               << lowered.error << "\n";
+                    return 1;
+                }
+                if (!lowered.hidden_global_buffers.empty()) {
+                    std::cerr << "cumetalc failed: kernel '" << lowered.entry_name << "': device global '"
+                              << lowered.hidden_global_buffers.front().name
+                              << "' needs a hidden buffer; compile with --backend=cumetal-ir\n";
                     return 1;
                 }
                 temp_stage_file = make_temp_path(".ll");
@@ -2681,6 +2729,7 @@ int main(int argc, char** argv) {
                 std::cout << "wrote " << options.output << "\n";
                 return 0;
             }
+            if (!select_kernel(compiled.gpu_ir)) return 1;
             temp_stage_file = make_temp_path(".metal");
             if (!write_text_output(temp_stage_file, compiled.source, true, &io_error)) {
                 std::cerr << "cumetalc failed: " << io_error << "\n";
@@ -2693,7 +2742,6 @@ int main(int argc, char** argv) {
                 compiled.source.find("vf64_") != std::string::npos;
             needs_libdevice_support =
                 compiled.source.find("cm_libdevice_") != std::string::npos;
-            options.kernel_name = compiled.gpu_ir.functions.front().name;
         } else if (emit_stage != EmitStage::kMetallib) {
             std::cerr << "cumetalc failed: LLVM inspection stages require "
                          "--backend=cumetal-ir (or use the input file directly)\n";
@@ -2825,7 +2873,17 @@ int main(int argc, char** argv) {
                 std::cerr << "cumetalc failed: " << compiled.error << "\n";
                 return 1;
             }
-            abi_sidecar = build_ir_abi_sidecar(compiled.gpu_ir, ptx_entry_name);
+            std::string unsupported_abi;
+            abi_sidecar = build_ir_abi_sidecar(compiled.gpu_ir, ptx_entry_name, {}, &unsupported_abi);
+            // Only a metallib carries a sidecar here; the MSL of a native executable does not need one (registration
+            // owns the globals of a .cu program).
+            if (!unsupported_abi.empty() && emit_stage == EmitStage::kMetallib) {
+                std::error_code ec;
+                std::filesystem::remove(raw_device_ll, ec);
+                std::filesystem::remove(device_ll, ec);
+                std::cerr << "cumetalc failed: " << unsupported_abi << "\n";
+                return 1;
+            }
             if (emit_stage != EmitStage::kMetallib) {
                 if (!emit_inspection_stage(compiled, emit_stage, options.output,
                                            options.overwrite, &io_error)) {
@@ -2838,6 +2896,7 @@ int main(int argc, char** argv) {
                 std::cout << "wrote " << options.output << "\n";
                 return 0;
             }
+            if (!select_kernel(compiled.gpu_ir)) return 1;
             temp_stage_file = make_temp_path(".metal");
             if (!write_text_output(temp_stage_file, compiled.source, true, &io_error)) {
                 std::cerr << "cumetalc failed: " << io_error << "\n";
@@ -2847,7 +2906,6 @@ int main(int argc, char** argv) {
             std::filesystem::remove(raw_device_ll, ec);
             std::filesystem::remove(device_ll, ec);
             options.input = temp_stage_file;
-            options.kernel_name = compiled.gpu_ir.functions.front().name;
             needs_vf64_support =
                 llvm_ir.find("double") != std::string::npos ||
                 compiled.source.find("cm_fp64_") != std::string::npos ||

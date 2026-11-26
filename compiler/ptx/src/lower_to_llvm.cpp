@@ -11014,6 +11014,7 @@ LowerToLlvmResult lower_ptx_to_llvm_ir(std::string_view ptx, const LowerToLlvmOp
                                    .llvm_param_name = param_name,
                                    .byte_count = symbol.size_bytes,
                                });
+        result.hidden_global_buffers.push_back({.name = symbol.name, .size_bytes = symbol.size_bytes});
     }
 
     std::unordered_map<std::string, ConstSymbolInfo> const_symbols;

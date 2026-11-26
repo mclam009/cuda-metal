@@ -21,9 +21,10 @@ compatibility claim. Implemented surfaces and detailed limitations remain in
   lane. GitHub Actions workflows are intentionally absent.
 - The typed shared-IR migration gate is not closed. With CUDA Clang 21-23, the
   reviewed 58-file production-metallib matrix is 58/58 for direct `.cu` and 57/58 for PTX
-  through `cumetal-ir`, while the legacy PTX backend is 50/58 because it rejects
+  through `cumetal-ir`, while the legacy PTX backend is 49/58 because it rejects
   the flat and nested aggregate calls, descriptor copies, FP64 device calls,
-  FP64 comparisons, and FP64 reciprocals.
+  FP64 comparisons, FP64 reciprocals, and kernels with device globals, whose
+  hidden buffers its ABI sidecar cannot describe.
   The authoritative reviewed manifest and gates are
   `tests/cuda_projects/backend_matrix_manifest.txt` and
   `conformance_compiler_backend_matrix{,_versions}`. The matrix is compile

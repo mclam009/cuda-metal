@@ -3495,7 +3495,8 @@ LowerToMetalResult lower_ptx_to_metal_source(std::string_view ptx, const LowerTo
         compile_options.fp64_mode = options.fp64_mode;
         const auto compiled = cumetal::metal::compile_ptx_to_msl(ptx, compile_options);
         result.warnings = compiled.warnings;
-        if (!compiled.ok || compiled.gpu_ir.functions.empty()) {
+        const auto* kernel = cumetal::ir::find_kernel(compiled.gpu_ir, options.entry_name);
+        if (!compiled.ok || kernel == nullptr) {
             result.error = !compiled.ok ? compiled.error
                                         : "CuMetal IR backend produced no kernel functions";
             if (!options.allow_legacy_fallback) {
@@ -3521,11 +3522,36 @@ LowerToMetalResult lower_ptx_to_metal_source(std::string_view ptx, const LowerTo
         }
         result.ok = true;
         result.matched = true;
-        result.entry_name = compiled.gpu_ir.functions.front().name;
+        result.entry_name = kernel->name;
         result.lowering_kind = MetalLoweringKind::kGenericCumetalIr;
         result.printf_formats = compiled.printf_formats;
         result.uses_device_heap = compiled.uses_device_heap;
         result.uses_device_launch_queue = compiled.uses_device_launch_queue;
+        // Promoted module globals are hidden Metal buffers; describe them the way cumetalc's ABI sidecar does so a
+        // driver-API module (no registration) can own their storage.
+        if (const auto& abi = kernel->kernel_abi; abi.has_value()) {
+            constexpr std::string_view kGlobalRole = "global_symbol:";
+            for (const auto& argument : abi->arguments) {
+                if (!argument.hidden_role.has_value() || !argument.hidden_role->starts_with(kGlobalRole)) continue;
+                PromotedGlobal global;
+                global.name = argument.hidden_role->substr(kGlobalRole.size());
+                const auto binding = std::find_if(
+                    abi->bindings.begin(), abi->bindings.end(),
+                    [&](const cumetal::ir::BindingDescriptor& candidate) {
+                        return candidate.hidden_role == argument.hidden_role;
+                    });
+                if (binding != abi->bindings.end()) {
+                    global.size = binding->size;
+                    global.alignment = std::max<std::uint32_t>(1, binding->alignment);
+                }
+                // The importer's decoded bytes are the only source: nothing parses the PTX text a second time. A
+                // global with none was declared without an initializer (zero-initialized).
+                if (const auto* bytes = cumetal::ir::find_global_initializer(compiled.gpu_ir, global.name)) {
+                    global.initializer = *bytes;
+                }
+                result.promoted_globals.push_back(std::move(global));
+            }
+        }
         const auto& caveats = compiled.gpu_ir.semantic_caveats;
         result.fp64_libdevice_via_f32 =
             std::find(caveats.begin(), caveats.end(),

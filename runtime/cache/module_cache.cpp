@@ -1,17 +1,19 @@
 #include "module_cache.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <unistd.h>
 
 #include <cstdio>
 #include <mutex>
 
-#include <chrono>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <string_view>
 #include <vector>
@@ -19,16 +21,13 @@
 namespace cumetal::cache {
 namespace {
 
-std::uint64_t fnv1a64(const std::uint8_t* bytes, std::size_t size) {
-    constexpr std::uint64_t kOffset = 1469598103934665603ull;
-    constexpr std::uint64_t kPrime = 1099511628211ull;
-
-    std::uint64_t hash = kOffset;
-    for (std::size_t i = 0; i < size; ++i) {
-        hash ^= static_cast<std::uint64_t>(bytes[i]);
-        hash *= kPrime;
-    }
-    return hash;
+std::string digest(const void* bytes, CC_LONG size) {
+    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(bytes, size, hash);
+    std::ostringstream out;
+    out << std::hex << std::setfill('0');
+    for (unsigned char byte : hash) out << std::setw(2) << static_cast<unsigned>(byte);
+    return out.str();
 }
 
 std::filesystem::path default_cache_root() {
@@ -65,12 +64,6 @@ std::filesystem::path resolve_cache_base_dir() {
         return fs::path(home) / "Library" / "Caches" / "io.cumetal";
     }
     return fs::temp_directory_path(ec) / "io.cumetal";
-}
-
-std::string hash_to_hex(std::uint64_t hash) {
-    std::ostringstream out;
-    out << std::hex << std::setfill('0') << std::setw(16) << hash;
-    return out.str();
 }
 
 bool ensure_directory(const std::filesystem::path& path, std::string* error_message) {
@@ -128,6 +121,22 @@ bool file_matches(const std::filesystem::path& path, const std::uint8_t* bytes, 
            std::memcmp(existing.data(), bytes, size) == 0;
 }
 
+bool publish_bytes(const std::filesystem::path& target, const std::uint8_t* bytes, std::size_t size,
+                   std::string* error_message) {
+    if (file_matches(target, bytes, size)) return true;
+    static std::atomic<std::uint64_t> sequence{0};
+    const std::filesystem::path temp = target.string() + ".tmp." + std::to_string(getpid()) + "." +
+                                       std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+    std::error_code ec;
+    if (write_file_bytes(temp, bytes, size, error_message)) {
+        std::filesystem::rename(temp, target, ec);
+        if (!ec) return true;
+        if (error_message) *error_message = "failed to publish " + target.string() + ": " + ec.message();
+    }
+    std::filesystem::remove(temp, ec);
+    return false;
+}
+
 }  // namespace
 
 std::filesystem::path bundled_cache_dir() {
@@ -151,8 +160,10 @@ std::filesystem::path cache_base_dir() {
 bool stage_metallib_bytes(const void* image,
                           std::size_t size,
                           std::filesystem::path* out_path,
-                          std::string* error_message) {
-    if (image == nullptr || size == 0 || out_path == nullptr) {
+                          std::string* error_message,
+                          std::string_view sidecar) {
+    constexpr auto max_size = std::numeric_limits<CC_LONG>::max();
+    if (image == nullptr || size == 0 || out_path == nullptr || size > max_size || sidecar.size() > max_size) {
         if (error_message != nullptr) {
             *error_message = "stage_metallib_bytes invalid argument";
         }
@@ -165,78 +176,16 @@ bool stage_metallib_bytes(const void* image,
         return false;
     }
 
-    const std::uint64_t hash = fnv1a64(bytes, size);
+    const auto abi = sidecar.empty() ? "bare" : digest(sidecar.data(), static_cast<CC_LONG>(sidecar.size()));
     const std::filesystem::path target =
-        root / ("metallib-" + hash_to_hex(hash) + "-" + std::to_string(size) + ".metallib");
-
-    std::error_code ec;
-    if (std::filesystem::exists(target, ec) && !ec && file_matches(target, bytes, size)) {
-        *out_path = target;
-        return true;
-    }
-
-    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-    const std::filesystem::path temp = target.string() + ".tmp." + std::to_string(nonce);
-    if (!write_file_bytes(temp, bytes, size, error_message)) {
-        std::filesystem::remove(temp, ec);
+        root / ("metallib-" + digest(bytes, static_cast<CC_LONG>(size)) + "-" + abi + ".metallib");
+    if (!sidecar.empty() && !publish_bytes(target.string() + ".cumetal-abi",
+                                           reinterpret_cast<const std::uint8_t*>(sidecar.data()),
+                                           sidecar.size(), error_message)) {
         return false;
     }
-
-    ec.clear();
-    std::filesystem::rename(temp, target, ec);
-    if (ec) {
-        if (!std::filesystem::exists(target, ec) || ec || !file_matches(target, bytes, size)) {
-            std::filesystem::remove(temp, ec);
-            if (error_message != nullptr) {
-                *error_message = "failed to publish cache file: " + target.string() + " (" +
-                                 ec.message() + ")";
-            }
-            return false;
-        }
-    }
-
+    if (!publish_bytes(target, bytes, size, error_message)) return false;
     *out_path = target;
-    return true;
-}
-
-
-bool stage_metallib_abi_sidecar(const std::filesystem::path& metallib_path,
-                                const void* sidecar,
-                                std::size_t size,
-                                std::string* error_message) {
-    if (sidecar == nullptr || size == 0 || metallib_path.empty()) {
-        if (error_message != nullptr) {
-            *error_message = "stage_metallib_abi_sidecar invalid argument";
-        }
-        return false;
-    }
-
-    const std::filesystem::path target = metallib_path.string() + ".cumetal-abi";
-    std::error_code ec;
-    if (std::filesystem::exists(target, ec) && !ec &&
-        file_matches(target, static_cast<const std::uint8_t*>(sidecar), size)) {
-        return true;
-    }
-
-    // Same publish-by-rename as the metallib itself: a reader must never see a
-    // sidecar that is half written, since a truncated one parses as invalid and
-    // sends the launch back to guessing.
-    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-    const std::filesystem::path temp = target.string() + ".tmp." + std::to_string(nonce);
-    if (!write_file_bytes(temp, static_cast<const std::uint8_t*>(sidecar), size, error_message)) {
-        std::filesystem::remove(temp, ec);
-        return false;
-    }
-
-    ec.clear();
-    std::filesystem::rename(temp, target, ec);
-    if (ec) {
-        std::filesystem::remove(temp, ec);
-        if (error_message != nullptr) {
-            *error_message = "failed to publish ABI sidecar: " + target.string();
-        }
-        return false;
-    }
     return true;
 }
 
