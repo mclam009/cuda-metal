@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fstream>
 #include <limits>
@@ -35,6 +36,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 struct CUstream_st {};
 
@@ -1372,46 +1377,120 @@ bool in_any_range(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& 
     return address < data[lo].second;
 }
 
+using AddressRanges = std::vector<std::pair<std::uintptr_t, std::uintptr_t>>;
+
+// Copies to and from device memory are CPU copies of shared memory. One core
+// reaches less than half of the memory bandwidth of an Apple silicon chip, so
+// a large copy, and the pointer scan that follows it, is split over the cores
+// in chunks; a chunk is scanned right after it is copied, while it is still in
+// the cache. Chunk boundaries are multiples of the pointer size, so no scanned
+// word straddles two chunks.
+constexpr std::size_t kCopyChunkBytes = std::size_t{4} << 20;
+constexpr std::size_t kParallelCopyMinBytes = std::size_t{16} << 20;
+static_assert(kCopyChunkBytes % alignof(std::uintptr_t) == 0);
+
+template <class Body>
+void for_each_copy_chunk(std::size_t size, Body& body) {
+    if (size < kParallelCopyMinBytes) {
+        body(0, size);
+        return;
+    }
+    struct Context {
+        Body* body;
+        std::size_t size;
+    } context{&body, size};
+    dispatch_apply_f((size + kCopyChunkBytes - 1) / kCopyChunkBytes,
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &context,
+                     [](void* raw, std::size_t chunk) {
+                         const auto* ctx = static_cast<const Context*>(raw);
+                         const std::size_t offset = chunk * kCopyChunkBytes;
+                         (*ctx->body)(offset, std::min(kCopyChunkBytes, ctx->size - offset));
+                     });
+}
+
+// Calls fix(offset, word) for each pointer-aligned word at data + offset, with
+// offset in [begin, end), that lies in one of RANGES (sorted, disjoint, not
+// empty). Pointer fields follow the platform ABI's natural pointer alignment.
+// Nearly every word of a copy is plain data outside [lowest, highest) of the
+// ranges, which NEON tests eight words at a time.
+template <class Fix>
+void for_each_word_in_ranges(const std::uint8_t* data, std::size_t begin, std::size_t end,
+                             const AddressRanges& ranges, Fix& fix) {
+    const std::uintptr_t low = ranges.front().first;
+    const std::uintptr_t span = ranges.back().second - low;
+    auto check = [&](std::size_t offset) {
+        std::uintptr_t word = 0;
+        std::memcpy(&word, data + offset, sizeof(word));
+        // word == 0 wraps around and fails the first test: low is not 0.
+        if (word - low < span && in_any_range(ranges, word)) fix(offset, word);
+    };
+    std::size_t offset = begin;
+#if defined(__ARM_NEON)
+    constexpr std::size_t kBlock = 8 * sizeof(std::uintptr_t);
+    const uint64x2_t vlow = vdupq_n_u64(low);
+    const uint64x2_t vspan = vdupq_n_u64(span);
+    for (; offset + kBlock <= end; offset += kBlock) {
+        const std::uint8_t* p = data + offset;
+        uint64x2_t hit = vcltq_u64(vsubq_u64(vreinterpretq_u64_u8(vld1q_u8(p)), vlow), vspan);
+        hit = vorrq_u64(hit, vcltq_u64(vsubq_u64(vreinterpretq_u64_u8(vld1q_u8(p + 16)), vlow), vspan));
+        hit = vorrq_u64(hit, vcltq_u64(vsubq_u64(vreinterpretq_u64_u8(vld1q_u8(p + 32)), vlow), vspan));
+        hit = vorrq_u64(hit, vcltq_u64(vsubq_u64(vreinterpretq_u64_u8(vld1q_u8(p + 48)), vlow), vspan));
+        if (vmaxvq_u32(vreinterpretq_u32_u64(hit)) == 0) continue;
+        for (std::size_t word = offset; word < offset + kBlock; word += sizeof(std::uintptr_t)) {
+            check(word);
+        }
+    }
+#endif
+    for (; offset + sizeof(std::uintptr_t) <= end; offset += sizeof(std::uintptr_t)) check(offset);
+}
+
+// Rewrites the pointer WORD at P into a tracked allocation to the allocation's
+// GPU virtual address; adds the buffer to RESIDENT_BUFFERS if not null.
+void relocate_word(RuntimeState& state, std::uint8_t* p, std::uintptr_t word,
+                   std::vector<std::shared_ptr<cumetal::metal_backend::Buffer>>* resident_buffers) {
+    cumetal::rt::AllocationTable::ResolvedAllocation resolved;
+    if (!state.allocations.resolve(reinterpret_cast<void*>(word), &resolved) ||
+        resolved.buffer == nullptr) {
+        return;
+    }
+    const std::uintptr_t gpu_base = resolved.buffer->device_address();
+    if (gpu_base == 0 || gpu_base > std::numeric_limits<std::uintptr_t>::max() - resolved.offset) {
+        return;
+    }
+    const std::uintptr_t relocated = gpu_base + resolved.offset;
+    std::memcpy(p, &relocated, sizeof(relocated));
+    if (resident_buffers != nullptr) {
+        resident_buffers->push_back(resolved.buffer);
+    }
+}
+
 void relocate_embedded_device_pointers(
     std::uint8_t* data, std::size_t size,
     std::vector<std::shared_ptr<cumetal::metal_backend::Buffer>>* resident_buffers = nullptr) {
     if (data == nullptr || size < sizeof(std::uintptr_t)) return;
     RuntimeState& state = runtime_state();
-    // Skip the O(size) word scan when every allocation's public base already
-    // is its device address: rewriting would store each word unchanged.
-    // Kernel-argument calls (resident_buffers != nullptr) must still scan,
-    // since the scan also collects buffer residency for the launch.
-    if (resident_buffers == nullptr &&
-        state.allocations.pointer_relocation_is_identity(/*to_device=*/true)) {
-        return;
-    }
-    const auto ranges = state.allocations.snapshot_ranges();
-    if (ranges.empty()) return;
     // CUDA permits aggregates passed by value to contain device pointers. The
     // public CuMetal pointer is normally the CPU mapping of a shared MTLBuffer,
     // while a pointer dereferenced inside Metal must be its GPU virtual address.
-    // Pointer fields follow the platform ABI's natural pointer alignment.
-    for (std::size_t offset = 0; offset + sizeof(std::uintptr_t) <= size;
-         offset += alignof(std::uintptr_t)) {
-        std::uintptr_t candidate = 0;
-        std::memcpy(&candidate, data + offset, sizeof(candidate));
-        if (candidate == 0 || !in_any_range(ranges, candidate)) continue;
-        cumetal::rt::AllocationTable::ResolvedAllocation resolved;
-        if (!state.allocations.resolve(reinterpret_cast<void*>(candidate), &resolved) ||
-            resolved.buffer == nullptr) {
-            continue;
-        }
-        const std::uintptr_t gpu_base = resolved.buffer->device_address();
-        if (gpu_base == 0 ||
-            gpu_base > std::numeric_limits<std::uintptr_t>::max() - resolved.offset) {
-            continue;
-        }
-        const std::uintptr_t relocated = gpu_base + resolved.offset;
-        std::memcpy(data + offset, &relocated, sizeof(relocated));
-        if (resident_buffers != nullptr) {
-            resident_buffers->push_back(resolved.buffer);
-        }
+    // Kernel arguments (resident_buffers != nullptr) are checked against every
+    // allocation, since the scan also collects buffer residency for the launch;
+    // a copy only against the allocations whose pointers it rewrites.
+    const auto ranges = resident_buffers != nullptr
+                            ? state.allocations.snapshot_ranges()
+                            : state.allocations.snapshot_relocated_ranges(
+                                  /*to_device=*/true, /*skip_device_kind=*/false);
+    if (ranges.empty()) return;
+    auto fix = [&](std::size_t offset, std::uintptr_t word) {
+        relocate_word(state, data + offset, word, resident_buffers);
+    };
+    if (resident_buffers != nullptr) {
+        for_each_word_in_ranges(data, 0, size, ranges, fix);
+        return;
     }
+    auto scan = [&](std::size_t offset, std::size_t length) {
+        for_each_word_in_ranges(data, offset, offset + length, ranges, fix);
+    };
+    for_each_copy_chunk(size, scan);
 }
 
 void relocate_embedded_device_pointers(
@@ -1423,40 +1502,80 @@ void relocate_embedded_device_pointers(
 
 bool use_metal_device_addresses();
 
-void restore_embedded_host_pointers(std::uint8_t* data, std::size_t size) {
-    if (data == nullptr || size < sizeof(std::uintptr_t)) return;
-    RuntimeState& state = runtime_state();
-    const bool device_addresses = use_metal_device_addresses();
-    if (state.allocations.pointer_relocation_is_identity(/*to_device=*/false)) {
+// Rewrites the pointer WORD at P into a tracked allocation to the allocation's
+// CPU mapping, unless the application's pointer to it is its GPU address.
+void restore_word(RuntimeState& state, bool device_addresses, std::uint8_t* p,
+                  std::uintptr_t word) {
+    cumetal::rt::AllocationTable::ResolvedAllocation resolved;
+    if (!state.allocations.resolve(reinterpret_cast<void*>(word), &resolved) ||
+        resolved.buffer == nullptr || resolved.buffer->contents() == nullptr) {
         return;
     }
-    const auto ranges = state.allocations.snapshot_ranges();
-    if (ranges.empty()) return;
-    for (std::size_t offset = 0; offset + sizeof(std::uintptr_t) <= size;
-         offset += alignof(std::uintptr_t)) {
-        std::uintptr_t candidate = 0;
-        std::memcpy(&candidate, data + offset, sizeof(candidate));
-        if (candidate == 0 || !in_any_range(ranges, candidate)) continue;
-        cumetal::rt::AllocationTable::ResolvedAllocation resolved;
-        if (!state.allocations.resolve(reinterpret_cast<void*>(candidate), &resolved) ||
-            resolved.buffer == nullptr || resolved.buffer->contents() == nullptr) {
-            continue;
-        }
-        // Hand back the pointer the application was given: a device
-        // allocation's public pointer is its GPU address when
-        // CUMETAL_USE_METAL_DEVICE_ADDRESSES is set, which is what a kernel
-        // stored; pinned memory's public pointer is always its CPU mapping.
-        if (device_addresses && resolved.kind == cumetal::rt::AllocationKind::kDevice) {
-            continue;
-        }
-        const std::uintptr_t host_base =
-            reinterpret_cast<std::uintptr_t>(resolved.buffer->contents());
-        if (host_base > std::numeric_limits<std::uintptr_t>::max() - resolved.offset) {
-            continue;
-        }
-        const std::uintptr_t restored = host_base + resolved.offset;
-        std::memcpy(data + offset, &restored, sizeof(restored));
+    // Hand back the pointer the application was given: a device allocation's
+    // public pointer is its GPU address when CUMETAL_USE_METAL_DEVICE_ADDRESSES
+    // is set, which is what a kernel stored; pinned memory's public pointer is
+    // always its CPU mapping.
+    if (device_addresses && resolved.kind == cumetal::rt::AllocationKind::kDevice) {
+        return;
     }
+    const std::uintptr_t host_base = reinterpret_cast<std::uintptr_t>(resolved.buffer->contents());
+    if (host_base > std::numeric_limits<std::uintptr_t>::max() - resolved.offset) {
+        return;
+    }
+    const std::uintptr_t restored = host_base + resolved.offset;
+    std::memcpy(p, &restored, sizeof(restored));
+}
+
+// The pointer fix-up of a copy, which runs after each chunk is copied: a copy
+// to device memory relocates the pointers that it carries into tracked
+// allocations to GPU addresses, a copy back restores them.
+enum class CopyFixup { kNone, kRelocate, kRestore };
+
+// memcpy(dst, src, size) between distinct buffers, with FIXUP applied to each
+// chunk of dst as it is copied; over the cores for a large copy.
+void copy_with_pointer_fixup(void* dst, const void* src, std::size_t size, CopyFixup fixup) {
+    if (size == 0) return;
+    // Fewer bytes than a pointer cannot carry one (a pointer-sized copy can), so a small copy, as of a
+    // scalar, needs none of the allocation ranges, which cost a walk of the whole table; memmove, as the
+    // overlapping case below.
+    if (size < sizeof(std::uintptr_t)) {
+        std::memmove(dst, src, size);
+        return;
+    }
+    auto* out = static_cast<std::uint8_t*>(dst);
+    const auto* in = static_cast<const std::uint8_t*>(src);
+    RuntimeState& state = runtime_state();
+    const bool device_addresses = use_metal_device_addresses();
+    AddressRanges ranges;
+    if (fixup == CopyFixup::kRelocate) {
+        ranges = state.allocations.snapshot_relocated_ranges(/*to_device=*/true,
+                                                             /*skip_device_kind=*/false);
+    } else if (fixup == CopyFixup::kRestore) {
+        ranges = state.allocations.snapshot_relocated_ranges(/*to_device=*/false,
+                                                             /*skip_device_kind=*/device_addresses);
+    }
+    auto fix = [&](std::size_t offset, std::uintptr_t word) {
+        if (fixup == CopyFixup::kRelocate) {
+            relocate_word(state, out + offset, word, nullptr);
+        } else {
+            restore_word(state, device_addresses, out + offset, word);
+        }
+    };
+    if (out < in + size && in < out + size) {
+        // Overlapping buffers: one memmove, then the fix-up.
+        std::memmove(out, in, size);
+        if (ranges.empty()) return;
+        auto scan = [&](std::size_t offset, std::size_t length) {
+            for_each_word_in_ranges(out, offset, offset + length, ranges, fix);
+        };
+        for_each_copy_chunk(size, scan);
+        return;
+    }
+    auto copy = [&](std::size_t offset, std::size_t length) {
+        std::memcpy(out + offset, in + offset, length);
+        if (!ranges.empty()) for_each_word_in_ranges(out, offset, offset + length, ranges, fix);
+    };
+    for_each_copy_chunk(size, copy);
 }
 
 bool use_metal_device_addresses() {
@@ -3721,14 +3840,15 @@ cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind 
             return fail(cudaErrorInvalidValue);
         }
         // The device is synchronized above, so pointer fields are fixed up
-        // in the destination after a single copy; the caller's source is
-        // never modified.
-        std::memmove(host_dst, host_src, count);
+        // in the destination as it is copied; the caller's source is never
+        // modified.
         const PointerFixup fixup = pointer_fixup_for_copy(dst, src);
-        if (fixup == PointerFixup::kToDevice) {
-            relocate_embedded_device_pointers(static_cast<std::uint8_t*>(host_dst), count);
-        } else if (fixup == PointerFixup::kToHost) {
-            restore_embedded_host_pointers(static_cast<std::uint8_t*>(host_dst), count);
+        if (fixup == PointerFixup::kNone) {
+            std::memmove(host_dst, host_src, count);
+        } else {
+            copy_with_pointer_fixup(host_dst, host_src, count,
+                                    fixup == PointerFixup::kToDevice ? CopyFixup::kRelocate
+                                                                     : CopyFixup::kRestore);
         }
     }
 
@@ -3823,8 +3943,7 @@ cudaError_t cudaMemcpyAsync(void* dst,
     std::shared_ptr<std::uint8_t[]> staged_h2d;
     if (count > 0 && fixup == PointerFixup::kToDevice) {
         staged_h2d.reset(new std::uint8_t[count]);
-        std::memcpy(staged_h2d.get(), host_src, count);
-        relocate_embedded_device_pointers(staged_h2d.get(), count);
+        copy_with_pointer_fixup(staged_h2d.get(), host_src, count, CopyFixup::kRelocate);
     }
     // A pageable destination must hold the data when this call returns; a
     // pageable source has been staged above (host-to-device) or is covered by
@@ -3835,10 +3954,9 @@ cudaError_t cudaMemcpyAsync(void* dst,
         [host_dst, host_src, count, fixup, staged_h2d]() {
             if (count == 0) return;
             if (staged_h2d != nullptr) {
-                std::memcpy(host_dst, staged_h2d.get(), count);
+                copy_with_pointer_fixup(host_dst, staged_h2d.get(), count, CopyFixup::kNone);
             } else if (fixup == PointerFixup::kToHost) {
-                std::memmove(host_dst, host_src, count);
-                restore_embedded_host_pointers(static_cast<std::uint8_t*>(host_dst), count);
+                copy_with_pointer_fixup(host_dst, host_src, count, CopyFixup::kRestore);
             } else {
                 std::memcpy(host_dst, host_src, count);
             }

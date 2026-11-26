@@ -44,6 +44,15 @@ public:
     // every word against it without the lock, calling resolve() only for words
     // that actually fall inside an allocation.
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> snapshot_ranges() const;
+    // The intervals of snapshot_ranges() whose words a memcpy actually rewrites:
+    // for to_device, the entries whose base is not their buffer's device
+    // address (a pointer into them is rewritten to that address); for host
+    // restore, the entries whose base is not their buffer's host contents
+    // address, without the device allocations when skip_device_kind (their
+    // pointers are handed back unchanged). A word in any other entry would be
+    // rewritten to itself, so a scan only needs these.
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> snapshot_relocated_ranges(
+        bool to_device, bool skip_device_kind) const;
     // True when rewriting every embedded pointer would be a no-op: for
     // to_device, every entry base already equals its buffer's device
     // address; for host restore, every entry base already equals its
@@ -59,6 +68,11 @@ private:
         unsigned int host_alloc_flags = 0;
         std::shared_ptr<metal_backend::Buffer> buffer;
         bool alias = false;
+        // The buffer's device address and host contents, which do not change in its lifetime, read once at insert:
+        // every copy of a pointer or more takes the relocated ranges, and asking each buffer again there (an
+        // Objective-C message to its MTLBuffer) cost a message per allocation per copy.
+        std::uintptr_t device_address = 0;
+        std::uintptr_t host_address = 0;
     };
 
     std::map<std::uintptr_t, Entry> entries_;
