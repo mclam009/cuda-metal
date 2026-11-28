@@ -194,6 +194,9 @@ target_compile_options(cumetal_ir
         -Wall
         -Wextra
         -Wpedantic
+        # Aggregates are initialized with their trailing fields left out on purpose (value-initialized), by position
+        # and with designated initializers; Clang 20 and later warn about both under -Wextra
+        -Wno-missing-field-initializers
 )
 
 add_library(cumetal_metal_codegen STATIC
@@ -225,6 +228,7 @@ target_compile_options(cumetal_metal_codegen
         -Wall
         -Wextra
         -Wpedantic
+        -Wno-missing-field-initializers
 )
 
 add_library(cumetal_passes STATIC
@@ -275,6 +279,7 @@ target_compile_options(cumetal_ptx_codegen
         -Wall
         -Wextra
         -Wpedantic
+        -Wno-missing-field-initializers
 )
 
 if(CUMETAL_ENABLE_CUDA_REGISTRATION)
@@ -390,6 +395,18 @@ target_compile_options(cumetal_runtime
         -Wall
         -Wextra
         -Wpedantic
+        -Wno-missing-field-initializers
+)
+
+# These four files call the CBLAS and CLAPACK interface of Accelerate, which macOS 13.3 deprecated. The replacement
+# (ACCELERATE_NEW_LAPACK) has other types (__LAPACK_int for __CLPK_integer, complex arguments) and needs changes at
+# about 100 call sites, so the warning is off for these files until that is done.
+set_source_files_properties(
+    runtime/rt/cublas.cpp
+    runtime/rt/cublaslt.cpp
+    runtime/rt/cudnn.cpp
+    runtime/rt/cusolver.cpp
+    PROPERTIES COMPILE_OPTIONS -Wno-deprecated-declarations
 )
 
 if(APPLE)
@@ -527,6 +544,7 @@ target_compile_options(cumetalc
         -Wall
         -Wextra
         -Wpedantic
+        -Wno-missing-field-initializers
 )
 
 target_compile_definitions(cumetalc
@@ -581,7 +599,6 @@ add_executable(cumetal-ptx2llvm
 
 target_link_libraries(cumetal-ptx2llvm
     PRIVATE
-        cumetal_common
         cumetal_ptx_codegen
 )
 
@@ -638,6 +655,7 @@ target_compile_options(cumetal_bench
         -Wall
         -Wextra
         -Wpedantic
+        -Wno-missing-field-initializers
 )
 
 add_executable(cumetal_fft_bench
