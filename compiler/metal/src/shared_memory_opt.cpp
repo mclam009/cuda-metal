@@ -811,7 +811,7 @@ PaddingPlan analyze_padding(const ir::Function& function,
     return plan;
 }
 
-void apply_padding(ir::Function& function, PaddingPlan& plan,
+void apply_padding(ir::Function& /*function*/, PaddingPlan& plan,
                    ir::ValueId* fresh) {
     int shift = 0;
     while ((std::int64_t{1} << shift) < plan.row_bytes) ++shift;

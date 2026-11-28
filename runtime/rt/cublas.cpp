@@ -142,7 +142,7 @@ static_assert(sizeof(Blas1Params) == 24, "Blas1Params must match the MSL layout"
 
 constexpr std::uint32_t kReduceOpDot = 0;
 constexpr std::uint32_t kReduceOpSumSq = 1;
-constexpr std::uint32_t kReduceOpAbsSum = 2;
+[[maybe_unused]] constexpr std::uint32_t kReduceOpAbsSum = 2;
 
 constexpr unsigned kBlas1Block = 256;
 
@@ -3845,14 +3845,14 @@ static inline cuDoubleComplex cadd_d(cuDoubleComplex a, cuDoubleComplex b) {
 static inline cuDoubleComplex cconj_d(cuDoubleComplex a) { return { a.x, -a.y }; }
 
 // Column-major element accessor for op(A).
-static inline cuComplex celem_f(const cuComplex* A, int ld,
-                                 cublasOperation_t op, int row, int col) {
+[[maybe_unused]] static inline cuComplex celem_f(const cuComplex* A, int ld,
+                                                  cublasOperation_t op, int row, int col) {
     if (op == CUBLAS_OP_N) return A[(size_t)col * ld + row];
     if (op == CUBLAS_OP_T) return A[(size_t)row * ld + col];
     return cconj_f(A[(size_t)row * ld + col]);
 }
-static inline cuDoubleComplex celem_d(const cuDoubleComplex* A, int ld,
-                                       cublasOperation_t op, int row, int col) {
+[[maybe_unused]] static inline cuDoubleComplex celem_d(const cuDoubleComplex* A, int ld,
+                                                        cublasOperation_t op, int row, int col) {
     if (op == CUBLAS_OP_N) return A[(size_t)col * ld + row];
     if (op == CUBLAS_OP_T) return A[(size_t)row * ld + col];
     return cconj_d(A[(size_t)row * ld + col]);

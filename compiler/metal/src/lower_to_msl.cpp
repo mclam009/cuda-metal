@@ -839,7 +839,7 @@ MslFunction make_device_launch_helper() {
     const auto low = [&](const MslExpr& value) {
         return MslExpression::cast(uint_type, value);
     };
-    const auto high = [&](const MslExpr& value, const char* name) {
+    const auto high = [&](const MslExpr& value, const char* /*name*/) {
         return MslExpression::cast(
             uint_type,
             MslExpression::binary(">>", value, literal("32", ulong_type),

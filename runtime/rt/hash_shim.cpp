@@ -12,7 +12,10 @@
 #include <cstdint>
 
 namespace std {
-namespace __1 {
+// libc++ declares its ABI namespace inline; reopening it without `inline` warns
+// (-Winline-namespace-reopened-noninline). The mangled name of __hash_memory is
+// the same either way.
+inline namespace __1 {
 
 size_t __hash_memory(const void* data, size_t size) noexcept {
     const auto* bytes = static_cast<const unsigned char*>(data);

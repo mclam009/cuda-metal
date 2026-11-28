@@ -1787,6 +1787,8 @@ cusparseStatus_t cusparseDcsrmv(cusparseHandle_t handle,
 
 struct cusparseSpSVDescr {
     // Analysis phase is a no-op on CPU; descriptor exists for API compat
+    // A member, because an empty struct has size 0 in C and 1 in C++ (-Wextern-c-compat).
+    char reserved = 0;
 };
 
 cusparseStatus_t cusparseSpSV_createDescr(cusparseSpSVDescr_t* descr) {

@@ -1008,7 +1008,7 @@ bool is_ptx_special_register(std::string_view token) {
     return kSpecial.count(token) != 0;
 }
 
-std::string extract_register_name(std::string_view text) {
+[[maybe_unused]] std::string extract_register_name(std::string_view text) {
     const std::size_t percent = text.find('%');
     if (percent == std::string::npos) {
         return {};
@@ -1043,7 +1043,7 @@ int register_bit_width_from_name(const std::string& reg) {
     return 0;
 }
 
-std::string sanitize_block_name(std::string name) {
+[[maybe_unused]] std::string sanitize_block_name(std::string name) {
     if (name.empty()) {
         return "lbl";
     }
@@ -2755,7 +2755,8 @@ class GenericLlvmEmitter {
     std::optional<std::string> emit_special_register_value(std::ostringstream& os,
                                                            const std::string& token,
                                                            int dst_bits) {
-        auto emit_extract = [&](const std::string& air_key, const std::string& reg_name, int idx) -> std::optional<std::string> {
+        auto emit_extract = [&](const std::string& air_key, const std::string& /*reg_name*/,
+                                int idx) -> std::optional<std::string> {
             const auto it = builtin_vector_arg_name_.find(air_key);
             if (it == builtin_vector_arg_name_.end()) {
                 return std::nullopt;

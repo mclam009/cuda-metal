@@ -751,6 +751,8 @@ struct cusolverDnParams {
     // Reserved for future generic-API configuration (algorithm selection,
     // deterministic modes). The bounded subset has no knobs yet, but the
     // lifecycle must be real because callers create and destroy it.
+    // A member, because an empty struct has size 0 in C and 1 in C++ (-Wextern-c-compat).
+    char reserved = 0;
 };
 
 cusolverStatus_t cusolverDnCreateParams(cusolverDnParams_t* params) {

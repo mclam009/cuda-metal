@@ -1400,7 +1400,7 @@ struct GuardedPaths {
                     first_register(select->operands[3]) != trim(select->operands[3])) continue;
                 const std::string destination = trim(select->operands[0]);
                 const std::string source = trim(select->operands[1]);
-                const int width = select->opcode == "selp.b32" ? 32 : 64;
+                const std::uint32_t width = select->opcode == "selp.b32" ? 32 : 64;
                 // Do not turn malformed select operands into valid mov tuples.
                 // Keep this proof restricted to matching scalar registers.
                 if (first_register(source) != source ||

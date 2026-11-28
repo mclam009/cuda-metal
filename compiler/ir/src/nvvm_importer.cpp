@@ -3559,6 +3559,10 @@ struct Importer {
             operation.opcode = OpCode::kFence;
             operation.memory_scope = MemoryScope::kDevice;
             operation.memory_ordering = import_ordering(fence->getOrdering());
+        // LLVM 23 deprecates BranchInst for CondBrInst and UncondBrInst, which older LLVMs do not have. BranchInst
+        // still handles both kinds, so this arm is the only place that needs the version guard when it is removed.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         } else if (const auto* branch = llvm::dyn_cast<llvm::BranchInst>(&instruction)) {
             if (branch->isConditional()) {
                 operation.opcode = OpCode::kCondBranch;
@@ -3577,6 +3581,7 @@ struct Importer {
                 if (!successor) return false;
                 operation.successors.push_back(std::move(*successor));
             }
+#pragma clang diagnostic pop
         } else if (const auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&instruction)) {
             operation.opcode = OpCode::kReturn;
             if (ret->getReturnValue() != nullptr) {

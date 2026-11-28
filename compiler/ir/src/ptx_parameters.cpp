@@ -51,7 +51,8 @@ void normalize_vector_parameter_transfers(cumetal::ptx::EntryFunction* function)
         const auto offset = parameter_slot_offset(address, name);
         const std::string tuple = trim(instruction.operands[load ? 0 : 1]);
         if (name.empty() || !offset || *offset < 0 || *offset % vector_bytes != 0 ||
-            *offset > std::numeric_limits<std::int64_t>::max() - bytes * (width - 1) ||
+            *offset > std::numeric_limits<std::int64_t>::max() -
+                          static_cast<std::int64_t>(bytes * (width - 1)) ||
             tuple.size() < 2 || tuple.front() != '{' || tuple.back() != '}') {
             rewritten.push_back(instruction);
             continue;
