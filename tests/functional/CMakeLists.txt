@@ -3635,6 +3635,13 @@ if(APPLE)
     set_tests_properties(functional_ptx_fp64_integer_conversions
         PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+    # Modules whose entries share a synthesized helper or a .func load on the typed backend (each entry is its own
+    # translation unit of one metallib), in the default and the strict typed mode.
+    add_test(NAME functional_ptx_driver_shared_helpers
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/run_ptx_driver_shared_helpers.py ${CMAKE_BINARY_DIR})
+    set_tests_properties(functional_ptx_driver_shared_helpers
+        PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+
     # #219: Rust-CUDA private globals in helpers, raw symbol address operands
     # and integer-carried addresses, run on the GPU with exact references.
     add_test(NAME functional_ptx_symbol_operands
@@ -4032,6 +4039,17 @@ add_test(
             $<TARGET_FILE:cumetal_driver_jit_compiler_missing_test>
             ${CMAKE_CURRENT_SOURCE_DIR}/reference/fp64_mul_add.ptx
 )
+
+# A Metal compile that fails with the toolchain installed is CUDA_ERROR_INVALID_PTX and names the rejected lowering,
+# not CUDA_ERROR_JIT_COMPILER_NOT_FOUND with the missing-toolchain warning.
+add_test(
+    NAME functional_driver_metal_compile_rejected
+    COMMAND bash
+            ${CMAKE_CURRENT_SOURCE_DIR}/run_driver_metal_compile_rejected.sh
+            $<TARGET_FILE:cumetal_driver_jit_compiler_missing_test>
+            ${CMAKE_CURRENT_SOURCE_DIR}/reference/fp64_mul_add.ptx
+)
+set_tests_properties(functional_driver_metal_compile_rejected PROPERTIES SKIP_RETURN_CODE 77)
 
 add_test(
     NAME functional_runtime_rope_neox

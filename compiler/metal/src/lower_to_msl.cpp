@@ -10993,6 +10993,15 @@ LowerToMslResult lower_to_msl(const ir::Module& metal_module) {
             }
         }
     }
+    // Only kernels are entry points. The driver lowers each entry of a module to
+    // its own translation unit and links them into one metallib, so a helper this
+    // lowering synthesizes (the CAS loop, the threadgroup float add, the 64-bit
+    // atomics, ...) or a PTX .func that two entries need, defined with external
+    // linkage in both, failed the link ("symbol multiply defined"), and with it
+    // the typed lowering of the whole module.
+    for (MslFunction& function : result.ast.functions) {
+        if (!function.is_kernel) function.internal_linkage = true;
+    }
     const MslPrintResult printed = print_msl(result.ast);
     if (!printed.ok) {
         result.error = "typed MSL printer rejected the legalized module";

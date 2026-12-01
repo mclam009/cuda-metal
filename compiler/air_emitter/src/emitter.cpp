@@ -912,4 +912,11 @@ EmitResult emit_metallib(const EmitOptions& options) {
     return validate_if_requested(options, std::move(result));
 }
 
+bool metal_compiler_available() {
+    const std::string xcrun = find_tool("xcrun");
+    const CommandResult found = run_command_capture(
+        (xcrun.empty() ? std::string("xcrun") : quote_shell(xcrun)) + " --find metal >/dev/null 2>&1");
+    return found.started && found.exit_code == 0;
+}
+
 }  // namespace cumetal::air_emitter

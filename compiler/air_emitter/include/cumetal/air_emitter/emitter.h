@@ -66,4 +66,10 @@ struct EmitResult {
 
 EmitResult emit_metallib(const EmitOptions& options);
 
+// Whether the xcrun that emit_metallib runs (CUMETAL_TOOL_XCRUN, else the one on
+// PATH) finds Apple's offline Metal compiler. emit_metallib falls back to its
+// experimental container whenever `xcrun metal` fails, for a missing compiler
+// and for code that the compiler rejects alike; this tells the two apart.
+bool metal_compiler_available();
+
 }  // namespace cumetal::air_emitter

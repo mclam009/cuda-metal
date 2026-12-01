@@ -855,9 +855,10 @@ SidecarWrite write_driver_abi_sidecar(const cumetal::ptx::ModuleInfo& module, co
 // Why a PTX module produced no metallib, apart from "this backend declined it", which the next backend may retry.
 // The ABI and I/O flags are terminal: they end the load, and no other backend is tried.
 struct PtxJitFailure {
-    // Apple's offline Metal compiler is not installed, or the typed MSL did not compile
-    // (CUDA_ERROR_JIT_COMPILER_NOT_FOUND). Not terminal: the legacy lowering is still tried, as it always was, and
-    // reports the missing toolchain itself.
+    // Apple's offline Metal compiler is not installed (CUDA_ERROR_JIT_COMPILER_NOT_FOUND). Not terminal: the legacy
+    // lowering is still tried, as it always was, and reports the missing toolchain itself. Generated code that the
+    // installed compiler rejects is no missing toolchain: that backend declined the module, and says why
+    // (report_metal_compile_failure).
     bool toolchain_missing = false;
     // The module needs an ABI that its metallib's metadata cannot carry: a device global of a size or alignment the
     // sidecar cannot describe, a hidden buffer of a lowering that records none, or more metadata than the driver
@@ -869,6 +870,39 @@ struct PtxJitFailure {
 
     [[nodiscard]] bool terminal() const { return unsupported_abi || io_error; }
 };
+
+// Whether Apple's offline Metal compiler is installed (asked once per process), for the xcrun that the emitter runs
+// (CUMETAL_TOOL_XCRUN or the one on PATH). The emitter falls back to its experimental container whenever `xcrun metal`
+// fails, for a missing compiler and for a compile or link error alike.
+bool metal_toolchain_present() {
+    static const bool present = cumetal::air_emitter::metal_compiler_available();
+    return present;
+}
+
+// The installed Metal compiler rejected the code a backend made of the module (an internal error of the lowering,
+// not of the program): the backend's diagnostic, from the emitter's log, in strict typed mode always and otherwise
+// with CUMETAL_DEBUG_ERRORS, as for a backend that declines the module.
+void report_metal_compile_failure(const char* backend, const cumetal::air_emitter::EmitResult& emitted,
+                                  bool always) {
+    if (!always && !cumetal::diag_env_truthy("CUMETAL_DEBUG_ERRORS")) return;
+    // The emitter logs the compiler's output and again its own error, which quotes that output: each line once.
+    std::string diagnostic;
+    std::unordered_set<std::string> shown;
+    for (const std::string& log : emitted.logs) {
+        std::size_t begin = 0;
+        while (begin < log.size()) {
+            const std::size_t end = std::min(log.find('\n', begin), log.size());
+            const std::string line = log.substr(begin, end - begin);
+            if (line.find("error") != std::string::npos && diagnostic.size() < 2000 && shown.insert(line).second) {
+                diagnostic += (diagnostic.empty() ? "" : "; ") + line;
+            }
+            begin = end + 1;
+        }
+    }
+    if (diagnostic.empty()) diagnostic = emitted.error.empty() ? "no diagnostic" : emitted.error;
+    std::fprintf(stderr, "%s: the Metal compiler rejected the %s lowering of the module: %s\n",
+                 always ? "CuMetal" : "CUMETAL_DEBUG_ERRORS", backend, diagnostic.c_str());
+}
 
 // Ends the JIT of a module whose ABI cannot be carried, saying why: unlike a backend's refusal, this is the only
 // explanation the caller gets.
@@ -1056,20 +1090,23 @@ bool try_typed_ptx_to_temp_metallib(const std::string& ptx, std::string* out_pat
     const cumetal::air_emitter::EmitResult emitted =
         cumetal::air_emitter::emit_metallib(emit_options);
     cleanup_metal();
-    if (!emitted.ok || emitted.output.empty()) {
+    const bool experimental = emitted.ok && !emitted.output.empty() &&
+                              emitted.mode_used == cumetal::air_emitter::EmitMode::kExperimentalContainer;
+    if (!emitted.ok || emitted.output.empty() || experimental) {
+        if (experimental) {
+            std::error_code ec;
+            std::filesystem::remove(emitted.output, ec);
+        }
         if (emitted.refused_by_size_limit) {
             // The toolchain is fine; the source was refused before it ran.
             std::fprintf(stderr, "cumetal: %s\n", emitted.error.c_str());
             return false;
         }
-        if (failure != nullptr) failure->toolchain_missing = true;
-        return false;
-    }
-    if (emitted.mode_used ==
-        cumetal::air_emitter::EmitMode::kExperimentalContainer) {
-        std::error_code ec;
-        std::filesystem::remove(emitted.output, ec);
-        if (failure != nullptr) failure->toolchain_missing = true;
+        if (!metal_toolchain_present()) {
+            if (failure != nullptr) failure->toolchain_missing = true;
+            return false;
+        }
+        report_metal_compile_failure("typed", emitted, backend == "cumetal-ir");
         return false;
     }
     std::string why;
@@ -1184,8 +1221,12 @@ bool emit_legacy_entry_metallib(const std::string& ptx,
     if (emitted.mode_used == cumetal::air_emitter::EmitMode::kExperimentalContainer) {
         // A test container without AIR: loading it would succeed and every
         // launch would then fail without naming the cause.
-        warn_metal_toolchain_missing();
         std::filesystem::remove(emitted.output, ec);
+        if (metal_toolchain_present()) {
+            report_metal_compile_failure("legacy", emitted, false);
+            return false;
+        }
+        warn_metal_toolchain_missing();
         if (failure != nullptr) failure->toolchain_missing = true;
         return false;
     }
