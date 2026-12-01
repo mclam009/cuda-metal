@@ -6360,29 +6360,88 @@ struct AstLowerer {
                     return declare_result(
                         operation, MslExpression::bitcast(MslType::floating(), raw));
                 }
-                const bool input64 = operation.operands.front().type.bit_width == 64;
+                const std::uint32_t input_bits = operation.operands.front().type.bit_width;
+                const bool input64 = input_bits == 64;
                 if (conversion == "signed_to_f64" ||
                     conversion == "unsigned_to_f64") {
+                    const bool from_signed = conversion == "signed_to_f64";
                     const std::string callee =
-                        "vf64_" + std::string(conversion == "signed_to_f64" ? "i" : "ui") +
+                        "vf64_" + std::string(from_signed ? "i" : "ui") +
                         (input64 ? "64" : "32") + "_to_f64";
+                    // An 8- or 16-bit source widens to the 32-bit entry point as its
+                    // own signedness says (its container is unsigned, so a plain
+                    // conversion zero-extended a negative s16).
+                    MslExpr widened = input;
+                    if (input_bits < 32) {
+                        widened = from_signed
+                            ? MslExpression::cast(MslType::sint(32), MslExpression::bitcast(
+                                  MslType::sint(input_bits), input))
+                            : MslExpression::cast(MslType::uint(32), MslExpression::bitcast(
+                                  MslType::uint(input_bits), input));
+                    }
                     return declare_result(
                         operation, MslExpression::call(
                                        callee,
-                                       {input, rounding_literal("0u")},
+                                       {widened, rounding_literal("0u")},
                                        MslType::uint(64)));
                 }
-                const bool output64 = operation.result_types.front().bit_width == 64;
+                const std::uint32_t output_bits = operation.result_types.front().bit_width;
+                const bool output64 = output_bits == 64;
+                const bool to_signed = conversion == "f64_to_signed";
                 const std::string callee =
                     "vf64_f64_to_" +
-                    std::string(conversion == "f64_to_signed" ? "i" : "ui") +
+                    std::string(to_signed ? "i" : "ui") +
                     (output64 ? "64" : "32");
+                // VF64 converts a NaN to 0; PTX to 1 << (width - 1), the most
+                // negative value of a signed type, at every width.
+                const MslType result_type = lower_result_type(operation);
+                const auto nan_checked = [&](const MslExpr& converted) {
+                    const MslType u64 = MslType::uint(64);
+                    const MslExpr magnitude = MslExpression::binary(
+                        "&", MslExpression::bitcast(u64, input),
+                        MslExpression::literal("0x7ffffffffffffffful", u64), u64);
+                    const MslExpr is_nan = MslExpression::binary(
+                        ">", magnitude, MslExpression::literal("0x7ff0000000000000ul", u64),
+                        MslType::boolean());
+                    const MslExpr nan_result = MslExpression::cast(
+                        result_type,
+                        MslExpression::literal(
+                            std::to_string(std::uint64_t{1} << (output_bits - 1)) + "ul", u64));
+                    return MslExpression::conditional(
+                        is_nan, nan_result, MslExpression::cast(result_type, converted),
+                        result_type);
+                };
+                if (output_bits < 32) {
+                    // The 32-bit entry point saturates to the 32-bit range; PTX
+                    // saturates to the destination's (truncating wrapped
+                    // (u16)16777217.0 to 1).
+                    const MslType wide = to_signed ? MslType::sint(32) : MslType::uint(32);
+                    const MslExpr converted = MslExpression::call(
+                        callee,
+                        {input, rounding_literal("1u"),
+                         MslExpression::literal("true", MslType::boolean())},
+                        wide);
+                    const std::int64_t high = to_signed ? (std::int64_t{1} << (output_bits - 1)) - 1
+                                                        : (std::int64_t{1} << output_bits) - 1;
+                    const MslExpr clamped = to_signed
+                        ? MslExpression::call(
+                              "clamp",
+                              {converted,
+                               MslExpression::literal(std::to_string(-high - 1), wide),
+                               MslExpression::literal(std::to_string(high), wide)},
+                              wide)
+                        : MslExpression::call(
+                              "min",
+                              {converted, MslExpression::literal(std::to_string(high) + "u", wide)},
+                              wide);
+                    return declare_result(operation, nan_checked(clamped));
+                }
                 return declare_result(
-                    operation, MslExpression::call(
+                    operation, nan_checked(MslExpression::call(
                                    callee,
                                    {input, rounding_literal("1u"),
                                     MslExpression::literal("true", MslType::boolean())},
-                                   lower_result_type(operation)));
+                                   result_type)));
             }
             MslExpr input = expression_for(operation.operands.front());
             if (operation.operands.front().type.kind == ir::TypeKind::kFloat &&

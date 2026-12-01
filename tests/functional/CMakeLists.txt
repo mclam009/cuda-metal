@@ -3628,6 +3628,13 @@ if(APPLE)
     set_tests_properties(functional_ptx_driver_raw_globals
         PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+    # Integer <-> binary64 cvt of every width and rounding mode on the GPU, bit for bit, with the typed and the legacy
+    # backend in the fast48, wide48 and ieee64 modes (the FP32-pair emulation had no 64-bit integer conversion).
+    add_test(NAME functional_ptx_fp64_integer_conversions
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/run_ptx_fp64_integer_conversions.py ${CMAKE_BINARY_DIR})
+    set_tests_properties(functional_ptx_fp64_integer_conversions
+        PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+
     # #219: Rust-CUDA private globals in helpers, raw symbol address operands
     # and integer-carried addresses, run on the GPU with exact references.
     add_test(NAME functional_ptx_symbol_operands

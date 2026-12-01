@@ -80,7 +80,24 @@ through the virtual FP64 support ABI:
 - negation, absolute value, raw moves, loads/stores, shared memory, and shuffles;
 - ordered comparisons, equality/inequality, and NaN/number predicates;
 - IEEE remainder and round-to-integer operations;
-- binary16/binary32 and signed/unsigned 32/64-bit integer conversions.
+- binary16/binary32 and signed/unsigned 8/16/32/64-bit integer conversions, in
+  every rounding mode, saturating to the integer's range; a NaN converts to
+  `1 << (width - 1)`, the most negative value of a signed type, as PTX's `cvt`
+  does for a binary64 source (VF64's entry points give 0, at every width).
+
+Integer conversions are exact in every software mode: `fast48` (and, for 8 and
+16 bits, which VF64's entry points do not take, every mode) converts with
+integer arithmetic on the register's binary64 bits, not through the pair.
+Before, `fast48` refused 64-bit integers on the generic path, which failed the
+load of a whole module (clang widens a 32-bit OpenMP loop index, so `(double)i`
+is `cvt.rn.f64.u64`), and went through one binary32 for 32-bit ones, so
+`(double)16777217` was 16777216 and a value just below an integer truncated to
+that integer. The typed backend zero-extended a negative 8- or 16-bit source
+and converted to an 8- or 16-bit destination through an unsigned 32-bit one,
+without its saturation, and both backends converted a NaN to 0.
+`functional_ptx_fp64_integer_conversions` compares every width (8 to 64 bits),
+direction and rounding mode bit for bit with exact host results, with both
+backends in all three software modes.
 
 Under `ieee64`, value-only round-to-nearest division (`vf64_div_rne`, which
 plain `/` and `div.rn.f64` lower to) uses VF64's certified table reciprocal for

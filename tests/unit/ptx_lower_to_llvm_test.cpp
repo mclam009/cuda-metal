@@ -2126,15 +2126,89 @@ $L_done:
                 "fp64 emulation stores packed FP32 pairs")) {
         return 1;
     }
-    if (!expect(contains(generic_fp64_lowered.llvm_ir, "sitofp i32") &&
-                    contains(generic_fp64_lowered.llvm_ir, "fptosi float"),
-                "fp64 emulation converts signed 32-bit integers in both directions")) {
+    // On the register's binary64 bits with integer arithmetic: through a float
+    // the conversions lost every bit past the 24th.
+    if (!expect(contains(generic_fp64_lowered.llvm_ir, "i2d_bits") &&
+                    contains(generic_fp64_lowered.llvm_ir, "d2i_signed") &&
+                    !contains(generic_fp64_lowered.llvm_ir, "sitofp i32") &&
+                    !contains(generic_fp64_lowered.llvm_ir, "fptosi float"),
+                "fp64 emulation converts signed 32-bit integers in both directions, exactly")) {
         return 1;
     }
     if (!expect(contains(generic_fp64_lowered.llvm_ir, "fcmp ord float") &&
                     contains(generic_fp64_lowered.llvm_ir, "fcmp uno float"),
                 "fp64 emulation lowers ordered and NaN predicates")) {
         return 1;
+    }
+
+    // Every integer width in both directions and every rounding mode, as clang
+    // emits them for OpenMP loops: a 32-bit index is widened to 64 bits, so
+    // (double)i is cvt.rn.f64.u64. The FP32-pair emulation refused the 64-bit
+    // ones ("this fp64 conversion is not supported by FP32-pair emulation"),
+    // which failed the load of the whole module, and VF64 refused 8 and 16 bits.
+    const std::string integer_fp64_ptx = R"PTX(
+.version 8.0
+.target sm_80
+.visible .entry integer_fp64_conversions()
+{
+    .reg .b16 %rs<10>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<24>;
+    mov.u64 %rd1, -3;
+    cvt.rn.f64.u64 %rd2, %rd1;
+    cvt.rz.f64.u64 %rd3, %rd1;
+    cvt.rm.f64.s64 %rd4, %rd1;
+    cvt.rp.f64.s64 %rd5, %rd1;
+    cvt.u32.u64 %r1, %rd1;
+    cvt.rn.f64.u32 %rd6, %r1;
+    cvt.rn.f64.s32 %rd7, %r1;
+    cvt.u16.u64 %rs1, %rd1;
+    cvt.rn.f64.s16 %rd8, %rs1;
+    cvt.rn.f64.u16 %rd9, %rs1;
+    cvt.rn.f64.s8 %rd12, %rs1;
+    cvt.rn.f64.u8 %rd13, %rs1;
+    cvt.rni.s64.f64 %rd10, %rd2;
+    cvt.rzi.u64.f64 %rd11, %rd2;
+    cvt.rmi.s32.f64 %r2, %rd4;
+    cvt.rpi.u32.f64 %r3, %rd5;
+    cvt.rzi.s16.f64 %rs2, %rd7;
+    cvt.rni.u16.f64 %rs3, %rd7;
+    cvt.rmi.s16.f64 %rs4, %rd7;
+    cvt.rpi.u16.f64 %rs5, %rd7;
+    cvt.rzi.s8.f64 %rs6, %rd12;
+    cvt.rni.u8.f64 %rs7, %rd13;
+    cvt.rmi.u8.f64 %rs8, %rd12;
+    cvt.rpi.s8.f64 %rs9, %rd13;
+    ret;
+}
+)PTX";
+    for (const cumetal::ptx::Fp64Mode mode :
+         {cumetal::ptx::Fp64Mode::kEmulate, cumetal::ptx::Fp64Mode::kWide48,
+          cumetal::ptx::Fp64Mode::kIEEE64}) {
+        cumetal::ptx::LowerToLlvmOptions integer_fp64_options;
+        integer_fp64_options.entry_name = "integer_fp64_conversions";
+        integer_fp64_options.strict = true;
+        integer_fp64_options.fp64_mode = mode;
+        const auto integer_fp64_lowered =
+            cumetal::ptx::lower_ptx_to_llvm_ir(integer_fp64_ptx, integer_fp64_options);
+        const std::string mode_name(cumetal::ptx::fp64_mode_name(mode));
+        if (!expect(integer_fp64_lowered.ok,
+                    ("fp64 conversions of 8- to 64-bit integers lower in " + mode_name).c_str())) {
+            std::fprintf(stderr, "  error: %s\n", integer_fp64_lowered.error.c_str());
+            return 1;
+        }
+        // The FP32-pair emulation converts every width with integer arithmetic,
+        // VF64 the 8- and 16-bit ones (its entry points take 32 and 64 bits).
+        const std::string& ir = integer_fp64_lowered.llvm_ir;
+        const bool emulated = mode == cumetal::ptx::Fp64Mode::kEmulate;
+        if (!expect(!contains(ir, "double") && !contains(ir, "itofp") && !contains(ir, "fptos") &&
+                        !contains(ir, "fptou") && contains(ir, "i2d_bits") &&
+                        contains(ir, "d2i_signed") && contains(ir, "d2i_unsigned") &&
+                        contains(ir, "@vf64_ui64_to_f64") != emulated &&
+                        contains(ir, "@vf64_f64_to_i32") != emulated,
+                    ("integer fp64 conversions use integer arithmetic only in " + mode_name).c_str())) {
+            return 1;
+        }
     }
 
     const std::string ieee64_ptx = R"PTX(

@@ -7204,10 +7204,9 @@ struct Importer {
                 // cvt.<round>.{s,u}{32,64}.f64: a binary64 -> integer
                 // conversion. The generic path would emit `int(bits)` -- a
                 // bit-pattern truncation that returns the low 32 bits of the
-                // storage word instead of the numeric value.
-                const bool signed_dest =
-                    instruction.opcode.find(".s32.f64") != std::string::npos ||
-                    instruction.opcode.find(".s64.f64") != std::string::npos;
+                // storage word instead of the numeric value. An 8- or 16-bit
+                // destination is signed as its type says, like a wider one.
+                const bool signed_dest = cvt_has_signed_destination(instruction.opcode);
                 operation.attributes["fp64_conversion"] =
                     signed_dest ? "f64_to_signed" : "f64_to_unsigned";
                 operation.attributes["rounding_mode"] =

@@ -1892,6 +1892,317 @@ class GenericLlvmEmitter {
         return out;
     }
 
+    // Leading-zero count of an i64 (an i32 result, 64 for v == 0), from two
+    // emit_clz_i32 halves.
+    std::string emit_clz_i64(std::ostringstream& os, const std::string& v) {
+        const std::string high64 = next_tmp("clz64_high64");
+        const std::string high = next_tmp("clz64_high");
+        const std::string low = next_tmp("clz64_low");
+        os << "  " << high64 << " = lshr i64 " << v << ", 32\n";
+        os << "  " << high << " = trunc i64 " << high64 << " to i32\n";
+        os << "  " << low << " = trunc i64 " << v << " to i32\n";
+        const std::string high_count = emit_clz_i32(os, high);
+        const std::string low_count = emit_clz_i32(os, low);
+        const std::string high_zero = next_tmp("clz64_high_zero");
+        const std::string low_total = next_tmp("clz64_low_total");
+        const std::string out = next_tmp("clz64");
+        os << "  " << high_zero << " = icmp eq i32 " << high << ", 0\n";
+        os << "  " << low_total << " = add i32 " << low_count << ", 32\n";
+        os << "  " << out << " = select i1 " << high_zero << ", i32 " << low_total << ", i32 "
+           << high_count << "\n";
+        return out;
+    }
+
+    // Whether a magnitude cut to `kept` rounds away from zero. `rest` holds the
+    // bits that were cut off, `half` the weight of the highest of them (0 when
+    // nothing was cut), `negative` is the sign of the value (an i1 or `false`),
+    // and `rounding` is vf64_rounding_mode's: 0 nearest even, 1 toward zero,
+    // 2 toward -inf, 3 toward +inf. All operands are i64.
+    std::string emit_integer_round_up(std::ostringstream& os, int rounding,
+                                      const std::string& kept, const std::string& rest,
+                                      const std::string& half, const std::string& negative) {
+        const std::string inexact = next_tmp("rnd_inexact");
+        const std::string up = next_tmp("rnd_up");
+        os << "  " << inexact << " = icmp ne i64 " << rest << ", 0\n";
+        if (rounding == 1) {
+            os << "  " << up << " = and i1 " << inexact << ", false\n";
+        } else if (rounding == 2) {
+            os << "  " << up << " = and i1 " << inexact << ", " << negative << "\n";
+        } else if (rounding == 3) {
+            const std::string positive = next_tmp("rnd_positive");
+            os << "  " << positive << " = xor i1 " << negative << ", true\n";
+            os << "  " << up << " = and i1 " << inexact << ", " << positive << "\n";
+        } else {
+            const std::string above = next_tmp("rnd_above");
+            const std::string tie = next_tmp("rnd_tie");
+            const std::string odd_bit = next_tmp("rnd_odd_bit");
+            const std::string odd = next_tmp("rnd_odd");
+            const std::string tie_odd = next_tmp("rnd_tie_odd");
+            const std::string nearest = next_tmp("rnd_nearest");
+            os << "  " << above << " = icmp ugt i64 " << rest << ", " << half << "\n";
+            os << "  " << tie << " = icmp eq i64 " << rest << ", " << half << "\n";
+            os << "  " << odd_bit << " = and i64 " << kept << ", 1\n";
+            os << "  " << odd << " = icmp ne i64 " << odd_bit << ", 0\n";
+            os << "  " << tie_odd << " = and i1 " << tie << ", " << odd << "\n";
+            os << "  " << nearest << " = or i1 " << above << ", " << tie_odd << "\n";
+            os << "  " << up << " = and i1 " << nearest << ", " << inexact << "\n";
+        }
+        return up;
+    }
+
+    // `value` >> `right` << `left` (i64, both shift counts i64 in 0..63), with
+    // the bits shifted out on the right and the weight of the highest of them.
+    struct IntegerCut {
+        std::string kept;
+        std::string rest;
+        std::string half;
+    };
+    IntegerCut emit_integer_cut(std::ostringstream& os, const std::string& value,
+                                const std::string& right, const std::string& left) {
+        const std::string shifted = next_tmp("cut_shifted");
+        const std::string kept = next_tmp("cut_kept");
+        const std::string unit = next_tmp("cut_unit");
+        const std::string mask = next_tmp("cut_mask");
+        const std::string rest = next_tmp("cut_rest");
+        const std::string half = next_tmp("cut_half");
+        os << "  " << shifted << " = lshr i64 " << value << ", " << right << "\n";
+        os << "  " << kept << " = shl i64 " << shifted << ", " << left << "\n";
+        os << "  " << unit << " = shl i64 1, " << right << "\n";
+        os << "  " << mask << " = sub i64 " << unit << ", 1\n";
+        os << "  " << rest << " = and i64 " << value << ", " << mask << "\n";
+        os << "  " << half << " = lshr i64 " << unit << ", 1\n";
+        return {kept, rest, half};
+    }
+
+    // The binary64 bits of an integer (cvt.{rn,rz,rm,rp}.f64.{s,u}{8,16,32,64}),
+    // rounded as `rounding` says, with integer arithmetic only. A register
+    // holds IEEE binary64 bits under FP32-pair emulation, so the conversion
+    // needs no float: it is exact wherever binary64 is (every integer of up to
+    // 53 bits) and correctly rounded beyond.
+    std::string emit_integer_to_f64_bits(std::ostringstream& os, const std::string& value,
+                                         int bits, bool is_signed, int rounding) {
+        std::string wide = value;
+        if (bits < 64) {
+            wide = next_tmp("i2d_wide");
+            os << "  " << wide << " = " << (is_signed ? "sext " : "zext ")
+               << llvm_int_type(bits) << " " << value << " to i64\n";
+        }
+        std::string negative = "false";
+        std::string magnitude = wide;
+        if (is_signed) {
+            negative = next_tmp("i2d_negative");
+            const std::string negated = next_tmp("i2d_negated");
+            magnitude = next_tmp("i2d_magnitude");
+            os << "  " << negative << " = icmp slt i64 " << wide << ", 0\n";
+            os << "  " << negated << " = sub i64 0, " << wide << "\n";
+            os << "  " << magnitude << " = select i1 " << negative << ", i64 " << negated
+               << ", i64 " << wide << "\n";
+        }
+        // The highest set bit decides the exponent: a significand of 53 bits is
+        // shifted right by msb - 52 and rounded, a shorter one left by 52 - msb.
+        // Its lowest bit set, zero (selected away at the end) shifts as 1 does.
+        const std::string nonzero = next_tmp("i2d_nonzero");
+        os << "  " << nonzero << " = or i64 " << magnitude << ", 1\n";
+        const std::string leading = emit_clz_i64(os, nonzero);
+        const std::string msb32 = next_tmp("i2d_msb32");
+        const std::string msb = next_tmp("i2d_msb");
+        os << "  " << msb32 << " = sub i32 63, " << leading << "\n";
+        os << "  " << msb << " = zext i32 " << msb32 << " to i64\n";
+        const std::string long_value = next_tmp("i2d_long");
+        const std::string excess = next_tmp("i2d_excess");
+        const std::string right = next_tmp("i2d_right");
+        const std::string deficit = next_tmp("i2d_deficit");
+        const std::string left = next_tmp("i2d_left");
+        os << "  " << long_value << " = icmp ugt i64 " << msb << ", 52\n";
+        os << "  " << excess << " = sub i64 " << msb << ", 52\n";
+        os << "  " << right << " = select i1 " << long_value << ", i64 " << excess << ", i64 0\n";
+        os << "  " << deficit << " = sub i64 52, " << msb << "\n";
+        os << "  " << left << " = select i1 " << long_value << ", i64 0, i64 " << deficit << "\n";
+        const IntegerCut cut = emit_integer_cut(os, magnitude, right, left);
+        const std::string up = emit_integer_round_up(os, rounding, cut.kept, cut.rest, cut.half,
+                                                     negative);
+        // (msb + 1022) << 52 plus the significand with its leading bit (2^52)
+        // is the exponent field msb + 1023 and the fraction; a rounding carry
+        // out of the significand moves into the exponent, as it should.
+        const std::string up64 = next_tmp("i2d_up64");
+        const std::string biased = next_tmp("i2d_biased");
+        const std::string exponent = next_tmp("i2d_exponent");
+        const std::string with_significand = next_tmp("i2d_with_significand");
+        const std::string rounded = next_tmp("i2d_rounded");
+        const std::string sign = next_tmp("i2d_sign");
+        const std::string signed_bits = next_tmp("i2d_signed_bits");
+        const std::string is_zero = next_tmp("i2d_is_zero");
+        const std::string out = next_tmp("i2d_bits");
+        os << "  " << up64 << " = zext i1 " << up << " to i64\n";
+        os << "  " << biased << " = add i64 " << msb << ", 1022\n";
+        os << "  " << exponent << " = shl i64 " << biased << ", 52\n";
+        os << "  " << with_significand << " = add i64 " << exponent << ", " << cut.kept << "\n";
+        os << "  " << rounded << " = add i64 " << with_significand << ", " << up64 << "\n";
+        os << "  " << sign << " = select i1 " << negative
+           << ", i64 -9223372036854775808, i64 0\n";
+        os << "  " << signed_bits << " = or i64 " << rounded << ", " << sign << "\n";
+        os << "  " << is_zero << " = icmp eq i64 " << magnitude << ", 0\n";
+        os << "  " << out << " = select i1 " << is_zero << ", i64 0, i64 " << signed_bits << "\n";
+        return out;
+    }
+
+    // What PTX's cvt makes of a binary64 NaN in an i<dst_bits>, whatever its
+    // signedness: 1 << (dst_bits - 1), the most negative value of a signed
+    // type (zero is the result only for a narrower float into fewer than 64 bits).
+    static std::string fp64_nan_integer(int dst_bits) {
+        return dst_bits == 64 ? "-9223372036854775808"
+                              : std::to_string(std::uint64_t{1} << (dst_bits - 1));
+    }
+
+    // `converted` (an i<dst_bits> of the binary64 bits `bits`), or PTX's result
+    // for a NaN.
+    std::string emit_fp64_nan_to_integer(std::ostringstream& os, const std::string& bits,
+                                         const std::string& converted, int dst_bits) {
+        const std::string magnitude = next_tmp("d2i_nan_magnitude");
+        const std::string is_nan = next_tmp("d2i_nan");
+        const std::string out = next_tmp("d2i_nan_checked");
+        os << "  " << magnitude << " = and i64 " << bits << ", 9223372036854775807\n";
+        os << "  " << is_nan << " = icmp ugt i64 " << magnitude << ", 9218868437227405312\n";
+        os << "  " << out << " = select i1 " << is_nan << ", " << llvm_int_type(dst_bits) << " "
+           << fp64_nan_integer(dst_bits) << ", " << llvm_int_type(dst_bits) << " " << converted
+           << "\n";
+        return out;
+    }
+
+    // The integer of binary64 bits (cvt.{rni,rzi,rmi,rpi}.{s,u}{8,16,32,64}.f64),
+    // with integer arithmetic only, as an i<dst_bits>: rounded as `rounding`
+    // says, then saturated to the destination's range as PTX's float-to-integer
+    // cvt is by default; NaN converts to 1 << (dst_bits - 1), as PTX's does for
+    // a binary64 source.
+    std::string emit_f64_bits_to_integer(std::ostringstream& os, const std::string& bits,
+                                         int dst_bits, bool is_signed, int rounding) {
+        const std::string sign_bit = next_tmp("d2i_sign_bit");
+        const std::string negative = next_tmp("d2i_negative");
+        const std::string exponent_bits = next_tmp("d2i_exponent_bits");
+        const std::string biased = next_tmp("d2i_biased");
+        const std::string fraction = next_tmp("d2i_fraction");
+        const std::string all_ones = next_tmp("d2i_all_ones");
+        const std::string has_fraction = next_tmp("d2i_has_fraction");
+        const std::string is_nan = next_tmp("d2i_is_nan");
+        const std::string normal = next_tmp("d2i_normal");
+        const std::string leading_bit = next_tmp("d2i_leading_bit");
+        const std::string significand = next_tmp("d2i_significand");
+        const std::string effective = next_tmp("d2i_effective");
+        const std::string power = next_tmp("d2i_power");
+        os << "  " << sign_bit << " = lshr i64 " << bits << ", 63\n";
+        os << "  " << negative << " = icmp ne i64 " << sign_bit << ", 0\n";
+        os << "  " << exponent_bits << " = lshr i64 " << bits << ", 52\n";
+        os << "  " << biased << " = and i64 " << exponent_bits << ", 2047\n";
+        os << "  " << fraction << " = and i64 " << bits << ", 4503599627370495\n";
+        os << "  " << all_ones << " = icmp eq i64 " << biased << ", 2047\n";
+        os << "  " << has_fraction << " = icmp ne i64 " << fraction << ", 0\n";
+        os << "  " << is_nan << " = and i1 " << all_ones << ", " << has_fraction << "\n";
+        os << "  " << normal << " = icmp ne i64 " << biased << ", 0\n";
+        os << "  " << leading_bit << " = select i1 " << normal
+           << ", i64 4503599627370496, i64 0\n";
+        os << "  " << significand << " = or i64 " << fraction << ", " << leading_bit << "\n";
+        os << "  " << effective << " = select i1 " << normal << ", i64 " << biased << ", i64 1\n";
+        // The value is significand * 2^power.
+        os << "  " << power << " = sub i64 " << effective << ", 1075\n";
+        // A magnitude of 2^63 or more (2^64 for u64; infinities and NaN too)
+        // does not fit the 64-bit arithmetic below and saturates; below that,
+        // a left shift is at most 10 (11).
+        const bool unsigned64 = !is_signed && dst_bits == 64;
+        const int limit = unsigned64 ? 1087 : 1086;
+        const int max_left = limit - 1076;
+        const std::string huge = next_tmp("d2i_huge");
+        const std::string positive_power = next_tmp("d2i_positive_power");
+        const std::string capped_power = next_tmp("d2i_capped_power");
+        const std::string left_capped = next_tmp("d2i_left_capped");
+        const std::string left = next_tmp("d2i_left");
+        const std::string negative_power = next_tmp("d2i_negative_power");
+        const std::string depth = next_tmp("d2i_depth");
+        const std::string deep = next_tmp("d2i_deep");
+        const std::string depth_capped = next_tmp("d2i_depth_capped");
+        const std::string right = next_tmp("d2i_right");
+        os << "  " << huge << " = icmp uge i64 " << biased << ", " << limit << "\n";
+        os << "  " << positive_power << " = icmp sgt i64 " << power << ", 0\n";
+        os << "  " << capped_power << " = icmp sgt i64 " << power << ", " << max_left << "\n";
+        os << "  " << left_capped << " = select i1 " << capped_power << ", i64 " << max_left
+           << ", i64 " << power << "\n";
+        os << "  " << left << " = select i1 " << positive_power << ", i64 " << left_capped
+           << ", i64 0\n";
+        // A right shift of 63 leaves nothing of a 53-bit significand and keeps
+        // all of it as the rest, as any deeper shift would.
+        os << "  " << negative_power << " = icmp slt i64 " << power << ", 0\n";
+        os << "  " << depth << " = sub i64 0, " << power << "\n";
+        os << "  " << deep << " = icmp sgt i64 " << depth << ", 63\n";
+        os << "  " << depth_capped << " = select i1 " << deep << ", i64 63, i64 " << depth << "\n";
+        os << "  " << right << " = select i1 " << negative_power << ", i64 " << depth_capped
+           << ", i64 0\n";
+        const IntegerCut cut = emit_integer_cut(os, significand, right, left);
+        const std::string up = emit_integer_round_up(os, rounding, cut.kept, cut.rest, cut.half,
+                                                     negative);
+        const std::string up64 = next_tmp("d2i_up64");
+        const std::string magnitude = next_tmp("d2i_magnitude");
+        os << "  " << up64 << " = zext i1 " << up << " to i64\n";
+        os << "  " << magnitude << " = add i64 " << cut.kept << ", " << up64 << "\n";
+        std::string value;
+        if (!is_signed) {
+            // Negative values clamp to 0 unless they round to it anyway.
+            const std::uint64_t umax = dst_bits == 64 ? ~std::uint64_t{0}
+                                                      : (std::uint64_t{1} << dst_bits) - 1;
+            const std::string umax_text = std::to_string(static_cast<std::int64_t>(umax));
+            const std::string above = next_tmp("d2i_above");
+            const std::string over = next_tmp("d2i_over");
+            const std::string clamped = next_tmp("d2i_clamped");
+            const std::string nonzero = next_tmp("d2i_nonzero");
+            const std::string below_zero = next_tmp("d2i_below_zero");
+            const std::string in_range = next_tmp("d2i_in_range");
+            value = next_tmp("d2i_unsigned");
+            os << "  " << above << " = icmp ugt i64 " << magnitude << ", " << umax_text << "\n";
+            os << "  " << over << " = or i1 " << huge << ", " << above << "\n";
+            os << "  " << clamped << " = select i1 " << over << ", i64 " << umax_text << ", i64 "
+               << magnitude << "\n";
+            os << "  " << nonzero << " = icmp ne i64 " << magnitude << ", 0\n";
+            os << "  " << below_zero << " = and i1 " << negative << ", " << nonzero << "\n";
+            os << "  " << in_range << " = select i1 " << below_zero << ", i64 0, i64 " << clamped
+               << "\n";
+            os << "  " << value << " = select i1 " << is_nan << ", i64 "
+               << fp64_nan_integer(dst_bits) << ", i64 " << in_range << "\n";
+        } else {
+            // The positive limit is 2^(n-1) - 1, the negative one -2^(n-1).
+            const std::uint64_t limit_magnitude = std::uint64_t{1} << (dst_bits - 1);
+            const std::string max_text =
+                std::to_string(static_cast<std::int64_t>(limit_magnitude - 1));
+            const std::string min_magnitude_text =
+                std::to_string(static_cast<std::int64_t>(limit_magnitude));
+            const std::string above_max = next_tmp("d2i_above_max");
+            const std::string positive_over = next_tmp("d2i_positive_over");
+            const std::string positive = next_tmp("d2i_positive");
+            const std::string above_min = next_tmp("d2i_above_min");
+            const std::string negative_over = next_tmp("d2i_negative_over");
+            const std::string negative_magnitude = next_tmp("d2i_negative_magnitude");
+            const std::string negated = next_tmp("d2i_negated");
+            const std::string with_sign = next_tmp("d2i_with_sign");
+            value = next_tmp("d2i_signed");
+            os << "  " << above_max << " = icmp ugt i64 " << magnitude << ", " << max_text << "\n";
+            os << "  " << positive_over << " = or i1 " << huge << ", " << above_max << "\n";
+            os << "  " << positive << " = select i1 " << positive_over << ", i64 " << max_text
+               << ", i64 " << magnitude << "\n";
+            os << "  " << above_min << " = icmp ugt i64 " << magnitude << ", "
+               << min_magnitude_text << "\n";
+            os << "  " << negative_over << " = or i1 " << huge << ", " << above_min << "\n";
+            os << "  " << negative_magnitude << " = select i1 " << negative_over << ", i64 "
+               << min_magnitude_text << ", i64 " << magnitude << "\n";
+            os << "  " << negated << " = sub i64 0, " << negative_magnitude << "\n";
+            os << "  " << with_sign << " = select i1 " << negative << ", i64 " << negated
+               << ", i64 " << positive << "\n";
+            os << "  " << value << " = select i1 " << is_nan << ", i64 "
+               << fp64_nan_integer(dst_bits) << ", i64 " << with_sign << "\n";
+        }
+        if (dst_bits == 64) return value;
+        const std::string narrow = next_tmp("d2i_narrow");
+        os << "  " << narrow << " = trunc i64 " << value << " to " << llvm_int_type(dst_bits)
+           << "\n";
+        return narrow;
+    }
+
     // Split IEEE-754 binary64 bits into a Dekker FP32 pair, keeping the residual.
     //
     //   hi = roundToNearestEven_f32(x)
@@ -4029,8 +4340,31 @@ class GenericLlvmEmitter {
                 os << "  " << converted << " = call " << llvm_int_type(cvt.dst.bits)
                    << " @" << function << "(i64 " << *raw << ", i32 " << rounding
                    << ", i1 true)\n";
+                // VF64 converts a NaN to 0.
+                const std::string checked =
+                    emit_fp64_nan_to_integer(os, *raw, converted, cvt.dst.bits);
                 return emit_store_reg_bits(os, dst, ensure_reg_slot(dst).bits,
-                                           converted, cvt.dst.bits);
+                                           checked, cvt.dst.bits);
+            }
+            // The VF64 entry points take 32- and 64-bit integers only. A register
+            // holds binary64 bits here too, so 8- and 16-bit integers use the
+            // exact integer conversions of the FP32-pair emulation.
+            if (cvt.dst.kind == PtxTypeSpec::Kind::kFloat && cvt.dst.bits == 64 &&
+                cvt.src.kind == PtxTypeSpec::Kind::kInt && cvt.src.bits < 32) {
+                auto value = emit_integer_from_any(os, src, cvt.src.bits, cvt.src.is_signed);
+                if (!value) return fail(instr, "integer-to-VF64 conversion source unsupported");
+                const std::string converted = emit_integer_to_f64_bits(
+                    os, *value, cvt.src.bits, cvt.src.is_signed, rounding);
+                return emit_store_reg_bits(os, dst, ensure_reg_slot(dst).bits, converted, 64);
+            }
+            if (cvt.src.kind == PtxTypeSpec::Kind::kFloat && cvt.src.bits == 64 &&
+                cvt.dst.kind == PtxTypeSpec::Kind::kInt && cvt.dst.bits < 32) {
+                auto raw = decode_fp64_raw_bits(os, src);
+                if (!raw) return fail(instr, "VF64-to-integer conversion source unsupported");
+                const std::string converted = emit_f64_bits_to_integer(
+                    os, *raw, cvt.dst.bits, cvt.dst.is_signed, rounding);
+                return emit_store_reg_bits(os, dst, ensure_reg_slot(dst).bits,
+                                           converted, cvt.dst.bits, cvt.dst.is_signed);
             }
             return fail(instr, "this VF64 conversion is not supported");
         }
@@ -4060,8 +4394,13 @@ class GenericLlvmEmitter {
                 const std::string zero = emit_float_constant(os, 0.0f, "fp64_cvt_zero");
                 return store_fp64_pair(os, dst, Fp64Pair{value->ir, zero});
             }
+            // Integer conversions work on the register's IEEE binary64 bits with
+            // integer arithmetic, so they are exact, round as the instruction
+            // says and take 64-bit integers too. Through a float they lost every
+            // bit past the 24th: (double)16777217 was 16777216, and a value just
+            // below an integer truncated to that integer (hi + lo rounded up).
             if (cvt.dst.kind == PtxTypeSpec::Kind::kFloat && cvt.dst.bits == 64 &&
-                cvt.src.kind == PtxTypeSpec::Kind::kInt && cvt.src.bits <= 32) {
+                cvt.src.kind == PtxTypeSpec::Kind::kInt && cvt.src.bits <= 64) {
                 auto value = decode_integer_operand(os, src, cvt.src.bits,
                                                     cvt.src.is_signed);
                 if (!value) {
@@ -4073,27 +4412,19 @@ class GenericLlvmEmitter {
                     value = Value{.ir = *special, .type = cvt.src,
                                   .bits = cvt.src.bits};
                 }
-                const std::string converted = next_tmp("int_to_fp64_hi");
-                os << "  " << converted << " = "
-                   << (cvt.src.is_signed ? "sitofp " : "uitofp ")
-                   << llvm_int_type(cvt.src.bits) << " " << value->ir
-                   << " to float\n";
-                const std::string zero = emit_float_constant(os, 0.0f, "fp64_cvt_zero");
-                return store_fp64_pair(os, dst, Fp64Pair{converted, zero});
+                const std::string converted = emit_integer_to_f64_bits(
+                    os, value->ir, cvt.src.bits, cvt.src.is_signed,
+                    vf64_rounding_mode(instr.opcode));
+                return emit_store_reg_bits(os, dst, ensure_reg_slot(dst).bits, converted, 64);
             }
             if (cvt.src.kind == PtxTypeSpec::Kind::kFloat && cvt.src.bits == 64 &&
-                cvt.dst.kind == PtxTypeSpec::Kind::kInt && cvt.dst.bits <= 32) {
-                auto pair = decode_fp64_pair(os, src);
-                if (!pair) return fail(instr, "fp64-to-integer conversion source unsupported");
-                const std::string combined = next_tmp("fp64_to_int_value");
-                os << "  " << combined << " = fadd float " << pair->hi << ", "
-                   << pair->lo << "\n";
-                const std::string converted = next_tmp("fp64_to_int");
-                os << "  " << converted << " = "
-                   << (cvt.dst.is_signed ? "fptosi float " : "fptoui float ")
-                   << combined << " to " << llvm_int_type(cvt.dst.bits) << "\n";
+                cvt.dst.kind == PtxTypeSpec::Kind::kInt && cvt.dst.bits <= 64) {
+                auto raw = decode_fp64_raw_bits(os, src);
+                if (!raw) return fail(instr, "fp64-to-integer conversion source unsupported");
+                const std::string converted = emit_f64_bits_to_integer(
+                    os, *raw, cvt.dst.bits, cvt.dst.is_signed, vf64_rounding_mode(instr.opcode));
                 return emit_store_reg_bits(os, dst, ensure_reg_slot(dst).bits,
-                                           converted, cvt.dst.bits);
+                                           converted, cvt.dst.bits, cvt.dst.is_signed);
             }
             return fail(instr,
                         "this fp64 conversion is not supported by FP32-pair emulation");
