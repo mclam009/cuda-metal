@@ -3628,6 +3628,13 @@ if(APPLE)
     set_tests_properties(functional_ptx_driver_raw_globals
         PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+    # cuModuleUnload removes the metallibs that the PTX JIT wrote to $TMPDIR together with their ABI sidecars (typed,
+    # legacy with one entry and with a metallib per entry).
+    add_test(NAME functional_ptx_driver_module_unload_files
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/run_ptx_driver_module_unload_files.py ${CMAKE_BINARY_DIR})
+    set_tests_properties(functional_ptx_driver_module_unload_files
+        PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+
     # Integer <-> binary64 cvt of every width and rounding mode on the GPU, bit for bit, with the typed and the legacy
     # backend in the fast48, wide48 and ieee64 modes (the FP32-pair emulation had no 64-bit integer conversion).
     add_test(NAME functional_ptx_fp64_integer_conversions

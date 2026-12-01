@@ -2529,9 +2529,11 @@ CUresult cuModuleUnload(CUmodule module) {
     for (void* storage : released_globals) cudaFree(storage);
 
     delete module;
+    // A metallib that the driver compiled has its ABI sidecar beside it, as every entry's metallib has.
     if (remove_owned_path) {
         std::error_code ec;
         std::filesystem::remove(owned_path, ec);
+        std::filesystem::remove(owned_path + ".cumetal-abi", ec);
     }
     for (const std::string& path : owned_entry_paths) {
         std::error_code ec;
