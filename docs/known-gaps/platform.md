@@ -33,7 +33,10 @@ flushes the same way. Cuport-Matrix reports that an Apple M6 keeps FP32
 subnormals with the same CuMetal build, so newer GPUs follow CUDA. Loads,
 stores, `__float_as_uint`/`__uint_as_float` and the software half/bfloat16
 conversions keep subnormal bit patterns on every GPU. Only arithmetic
-flushes. Emulating IEEE subnormals on every FP32 operation would slow down
+flushes. Rounding to an integer (`floorf`, `ceilf`, PTX's `cvt.rmi`/`cvt.rpi`
+and libdevice's `__float2int_rd` and its kind) classifies a subnormal operand
+on its bits, so `floorf(-1e-45f)` is `-1` on every GPU. Emulating IEEE
+subnormals on every FP32 operation would slow down
 all float code, so CuMetal does not do it. In the other direction, NVRTC's `-ftz`
 is accepted as a no-op: only `--use_fast_math`'s module-wide fast-math asks
 Metal to flush. `--fp64=fast48` doubles have binary32 range and lose

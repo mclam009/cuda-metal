@@ -17,6 +17,11 @@ def main(lower, opt):
         ("cvt.rzi.s32.f32 %r, %f;", 0x7fc00000, 0),
         ("mov.b16 %h, 0xfc00; cvt.rzi.s16.f16 %h, %h; cvt.s32.s16 %r, %h;", 0, -32768),
     ]
+    for function, bits, expected in (("__nv_float2int_rn", 0x4f000000, 2147483647),
+                                     ("__nv_float2uint_rz", 0x7f800000, -1),
+                                     ("__nv_float2int_ru", 0x7fc00000, 0)):
+        cases.append(("{ .param .b32 a; .param .b32 b; st.param.b32 [a], %f; "
+                      f"call.uni (b), {function}, (a); ld.param.b32 %r, [b]; }}", bits, expected))
     with tempfile.TemporaryDirectory() as work:
         ptx, ir = Path(work) / "constant.ptx", Path(work) / "constant.ll"
         failed = False

@@ -7170,6 +7170,9 @@ struct Importer {
                 operation.operands.push_back(
                     bit_container_operand(1, Type::floating(32)));
                 operation.attributes["builtin"] = "true";
+                // .ftz flushes a subnormal operand of floor and ceil to zero.
+                if (instruction.opcode.find(".ftz.") != std::string::npos)
+                    operation.attributes["flush_subnormal"] = "true";
                 operation.attributes["callee"] =
                     instruction.opcode.find(".rni.") != std::string::npos
                         ? "rint"

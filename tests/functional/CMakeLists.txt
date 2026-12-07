@@ -3649,6 +3649,13 @@ if(APPLE)
     set_tests_properties(functional_ptx_float_integer_conversions
         PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+    # libdevice's float -> integer conversions (__nv_float2ll_rd, __nv_double2int_rn, ...) as PTX's cvt, and floorf and
+    # ceilf of subnormals (cvt.rmi/rpi.f32.f32, __nv_floorf, __nv_ceilf), with the typed and the legacy backend.
+    add_test(NAME functional_ptx_libdevice_conversions
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/run_ptx_libdevice_conversions.py ${CMAKE_BINARY_DIR})
+    set_tests_properties(functional_ptx_libdevice_conversions
+        PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+
     # Modules whose entries share a synthesized helper or a .func load on the typed backend (each entry is its own
     # translation unit of one metallib), in the default and the strict typed mode.
     add_test(NAME functional_ptx_driver_shared_helpers

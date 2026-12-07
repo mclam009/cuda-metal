@@ -2218,26 +2218,69 @@ $L_done:
     // compiler takes), and rmi and rpi classify a subnormal f32 on its bits
     // (the GPU flushes the operand of floor and ceil), unless .ftz flushes it
     // or the GPU's result is right anyway (an unsigned rmi saturates to 0).
+    // libdevice's conversions (__nv_float2ll_rd, __nv_double2int_rn, ...) are
+    // these cvt too: VF64 takes an f64 NaN to 0, so its result is checked. The
+    // rounding of an f32 to an integral f32 classifies subnormals as well.
     struct FloatToIntegerCase {
         const char* instructions;
         std::vector<const char*> present;
         std::vector<const char*> absent;
+        cumetal::ptx::Fp64Mode fp64_mode = cumetal::ptx::Fp64Mode::kEmulate;
     };
     const std::vector<FloatToIntegerCase> float_to_integer_cases = {
         {"cvt.rni.s64.f32 %rd2, %r1;",
          {"f2l_nan", "i64 9223372036854775807", "i64 -9223372036854775808"},
-         {"f2i_subnormal"}},
-        {"cvt.rzi.u64.f32 %rd2, %r1;", {"f2l_nan", "f2l_capped", "i64 -1,"}, {"f2i_subnormal"}},
-        {"cvt.rpi.u64.f16 %rd2, %rs1;", {"fpext half", "f2l_nan"}, {"double", "f2i_subnormal"}},
+         {"f32_subnormal"}},
+        {"cvt.rzi.u64.f32 %rd2, %r1;", {"f2l_nan", "f2l_capped", "i64 -1,"}, {"f32_subnormal"}},
+        {"cvt.rpi.u64.f16 %rd2, %rs1;", {"fpext half", "f2l_nan"}, {"double", "f32_subnormal"}},
         {"cvt.rzi.s32.f16 %r2, %rs1; cvt.s64.s32 %rd2, %r2;", {"fpext half", "i32 2147483647,"},
          {"double"}},
-        {"cvt.rmi.s32.f32 %r2, %r1; cvt.s64.s32 %rd2, %r2;", {"f2i_subnormal", "f2l_nan"}, {}},
-        {"cvt.rpi.u16.f32 %rs2, %r1; cvt.u64.u16 %rd2, %rs2;", {"f2i_subnormal"}, {}},
-        {"cvt.rmi.s64.f32 %rd2, %r1;", {"f2i_subnormal", "f2l_nan"}, {}},
-        {"cvt.rmi.u32.f32 %r2, %r1; cvt.u64.u32 %rd2, %r2;", {"i32 -1,"}, {"f2i_subnormal"}},
+        {"cvt.rmi.s32.f32 %r2, %r1; cvt.s64.s32 %rd2, %r2;", {"f32_subnormal", "f2l_nan"}, {}},
+        {"cvt.rpi.u16.f32 %rs2, %r1; cvt.u64.u16 %rd2, %rs2;", {"f32_subnormal"}, {}},
+        {"cvt.rmi.s64.f32 %rd2, %r1;", {"f32_subnormal", "f2l_nan"}, {}},
+        {"cvt.rmi.u32.f32 %r2, %r1; cvt.u64.u32 %rd2, %r2;", {"i32 -1,"}, {"f32_subnormal"}},
         {"cvt.rmi.ftz.s32.f32 %r2, %r1; cvt.s64.s32 %rd2, %r2;", {"i32 2147483647,"},
-         {"f2i_subnormal"}},
-        {"cvt.rpi.ftz.s64.f32 %rd2, %r1;", {"f2l_nan"}, {"f2i_subnormal"}},
+         {"f32_subnormal"}},
+        {"cvt.rpi.ftz.s64.f32 %rd2, %r1;", {"f2l_nan"}, {"f32_subnormal"}},
+        {"{ .param .b32 a; .param .b64 r; st.param.b32 [a], %r1; "
+         "call.uni (r), __nv_float2ll_rn, (a); ld.param.b64 %rd2, [r]; }",
+         {"@llvm.rint.f32", "f2l_nan", "i64 9223372036854775807"},
+         {"f32_subnormal"}},
+        {"{ .param .b32 a; .param .b64 r; st.param.b32 [a], %r1; "
+         "call.uni (r), __nv_float2ull_rd, (a); ld.param.b64 %rd2, [r]; }",
+         {"@llvm.floor.f32", "f2l_nan", "i64 -1,"},
+         {"f32_subnormal"}},
+        {"{ .param .b32 a; .param .b32 r; st.param.b32 [a], %r1; "
+         "call.uni (r), __nv_float2int_rd, (a); ld.param.b32 %r2, [r]; } cvt.s64.s32 %rd2, %r2;",
+         {"@llvm.floor.f32", "f32_subnormal", "i32 -1, i32 0", "i32 2147483647,"}, {}},
+        {"{ .param .b32 a; .param .b32 r; st.param.b32 [a], %r1; "
+         "call.uni (r), __nv_float2uint_ru, (a); ld.param.b32 %r2, [r]; } cvt.u64.u32 %rd2, %r2;",
+         {"@llvm.ceil.f32", "f32_subnormal", "i32 0, i32 1", "i32 -1,"}, {}},
+        {"{ .param .b32 a; .param .b32 r; st.param.b32 [a], %r1; "
+         "call.uni (r), __nv_floorf, (a); ld.param.b32 %r2, [r]; } cvt.u64.u32 %rd2, %r2;",
+         {"@llvm.floor.f32", "f32_subnormal", "float -1.000000e+00, float 0.000000e+00"},
+         {}},
+        {"cvt.rpi.f32.f32 %r2, %r1; cvt.u64.u32 %rd2, %r2;",
+         {"@llvm.ceil.f32", "f32_subnormal", "float -0.000000e+00, float 1.000000e+00"},
+         {}},
+        {"cvt.rmi.ftz.f32.f32 %r2, %r1; cvt.u64.u32 %rd2, %r2;", {"@llvm.floor.f32"},
+         {"f32_subnormal"}},
+        {"cvt.rni.f32.f32 %r2, %r1; cvt.u64.u32 %rd2, %r2;", {"@llvm.rint.f32"},
+         {"f32_subnormal"}},
+        {"{ .param .b64 a; .param .b32 r; st.param.b64 [a], %rd1; "
+         "call.uni (r), __nv_double2int_rn, (a); ld.param.b32 %r2, [r]; } cvt.s64.s32 %rd2, %r2;",
+         {"@vf64_f64_to_i32", "d2i_nan", "i32 2147483648, i32 %nvconv_i"},
+         {},
+         cumetal::ptx::Fp64Mode::kWide48},
+        {"{ .param .b64 a; .param .b64 r; st.param.b64 [a], %rd1; "
+         "call.uni (r), __nv_double2ull_rz, (a); ld.param.b64 %rd2, [r]; }",
+         {"@vf64_f64_to_ui64", "d2i_nan", "i64 -9223372036854775808"},
+         {},
+         cumetal::ptx::Fp64Mode::kIEEE64},
+        {"{ .param .b64 a; .param .b32 r; st.param.b64 [a], %rd1; "
+         "call.uni (r), __nv_double2uint_rd, (a); ld.param.b32 %r2, [r]; } cvt.u64.u32 %rd2, %r2;",
+         {"@vf64_f64_to_ui32", "d2i_nan", "i32 2147483648"},
+         {}},
     };
     bool float_to_integer_ok = true;
     for (const FloatToIntegerCase& test : float_to_integer_cases) {
@@ -2260,6 +2303,7 @@ $L_done:
         cumetal::ptx::LowerToLlvmOptions float_to_integer_options;
         float_to_integer_options.entry_name = "float_to_integer";
         float_to_integer_options.strict = true;
+        float_to_integer_options.fp64_mode = test.fp64_mode;
         const auto float_to_integer_lowered =
             cumetal::ptx::lower_ptx_to_llvm_ir(float_to_integer_ptx, float_to_integer_options);
         const std::string label = std::string("float -> integer conversion lowers: ") + test.instructions;

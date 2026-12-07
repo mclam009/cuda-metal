@@ -471,6 +471,46 @@ bool test_float_to_integer_contracts() {
     return ok;
 }
 
+// libdevice's float -> integer routes are PTX's cvt: a NaN gives 1 << 63 for a
+// 64-bit result, and _rd and _ru round a subnormal away from zero. floor and
+// ceil of an f32 classify a subnormal on its bits (the GPU flushes their
+// operand), and with .ftz flush it to a zero of its sign whatever the GPU does.
+bool test_libdevice_conversions_and_subnormal_rounding() {
+    using namespace cumetal;
+    bool ok = true;
+    const auto compile = [](const std::string& declaration, const std::string& body) {
+        return metal::compile_ptx_to_msl(
+            ".version 7.1\n.target sm_80\n.address_size 64\n" + declaration +
+            ".visible .entry convert(.param .f32 input, .param .u64 .ptr output) {\n"
+            ".reg .f32 %f<3>;\n.reg .b32 %r<3>;\n.reg .b64 %rd<3>;\n"
+            "ld.param.f32 %f1, [input];\nld.param.u64 %rd1, [output];\n" + body +
+            "st.global.b64 [%rd1], %rd2;\nret;\n}\n");
+    };
+    const auto routed = compile(
+        ".extern .func (.param .b64 r) __nv_float2ll_rd(.param .b32 a);\n",
+        "{\n.param .b32 a;\n.param .b64 r;\nst.param.f32 [a], %f1;\n"
+        "call.uni (r), __nv_float2ll_rd, (a);\nld.param.b64 %rd2, [r];\n}\n");
+    ok &= expect(routed.ok, "__nv_float2ll_rd compiles: " + routed.error);
+    ok &= expect(routed.source.find("ulong(9223372036854775808ul)") != std::string::npos &&
+                     routed.source.find("< 8388608u") != std::string::npos,
+                 "__nv_float2ll_rd takes a NaN to 1 << 63 and classifies a subnormal as cvt.rmi.s64.f32");
+    struct Rounding { const char* opcode; const char* expected; };
+    const Rounding roundings[] = {
+        {"cvt.rmi.f32.f32", "? -1.0f : 0.0f : floor("},
+        {"cvt.rpi.f32.f32", "? -0.0f : 1.0f : ceil("},
+        {"cvt.rmi.ftz.f32.f32", "? -0.0f : 0.0f : floor("},
+        {"cvt.rpi.ftz.f32.f32", "? -0.0f : 0.0f : ceil("},
+    };
+    for (const Rounding& rounding : roundings) {
+        const auto compiled = compile(
+            "", std::string(rounding.opcode) + " %f2, %f1;\nmov.b32 %r1, %f2;\ncvt.u64.u32 %rd2, %r1;\n");
+        ok &= expect(compiled.ok, std::string(rounding.opcode) + " compiles: " + compiled.error);
+        ok &= expect(compiled.source.find(rounding.expected) != std::string::npos,
+                     std::string(rounding.opcode) + " classifies a subnormal operand on its bits");
+    }
+    return ok;
+}
+
 bool test_call_return_slot_definitions() {
     using namespace cumetal;
     bool ok = true;
@@ -2375,6 +2415,7 @@ int main() {
     }
     ok &= test_instruction_result_contracts();
     ok &= test_float_to_integer_contracts();
+    ok &= test_libdevice_conversions_and_subnormal_rounding();
     ok &= test_call_return_slot_definitions();
     ok &= test_local_pointer_memory_proof_paths();
     ok &= test_pointer_memory_bounded_loops();
