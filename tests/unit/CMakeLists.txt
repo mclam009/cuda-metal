@@ -626,6 +626,11 @@ add_test(
     NAME unit_ptx_lower_to_llvm
     COMMAND cumetal_ptx_lower_to_llvm_test
 )
+if(EXISTS "${LLVM_TOOLS_BINARY_DIR}/opt")
+    add_test(NAME unit_ptx_constant_conversions
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/run_ptx_constant_conversions.py
+            $<TARGET_FILE:cumetal-ptx2llvm> ${LLVM_TOOLS_BINARY_DIR}/opt)
+endif()
 
 add_test(
     NAME unit_ptx_lower_to_metal

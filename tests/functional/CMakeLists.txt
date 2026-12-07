@@ -3642,6 +3642,13 @@ if(APPLE)
     set_tests_properties(functional_ptx_fp64_integer_conversions
         PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+    # f32 and f16 -> integer cvt of every width and rounding mode on the GPU, bit for bit, with the typed and the legacy
+    # backend (the legacy one did not saturate 64-bit results or convert NaN to 1 << 63, and took no f16 source).
+    add_test(NAME functional_ptx_float_integer_conversions
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/run_ptx_float_integer_conversions.py ${CMAKE_BINARY_DIR})
+    set_tests_properties(functional_ptx_float_integer_conversions
+        PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+
     # Modules whose entries share a synthesized helper or a .func load on the typed backend (each entry is its own
     # translation unit of one metallib), in the default and the strict typed mode.
     add_test(NAME functional_ptx_driver_shared_helpers

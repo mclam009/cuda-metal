@@ -2203,6 +2203,79 @@ class GenericLlvmEmitter {
         return narrow;
     }
 
+    // PTX saturates after rounding. Keep an out-of-range LLVM cast off the selected path;
+    // a NaN gives zero except for a 64-bit result, where PTX specifies the high bit.
+    std::string emit_float_to_integer(std::ostringstream& os, const std::string& value, int bits, bool is_signed) {
+        const std::string type = llvm_int_type(bits);
+        const std::uint64_t sign_bit = std::uint64_t{1} << (bits - 1);
+        const std::string minimum = is_signed ? "-" + std::to_string(sign_bit) : "0";
+        const std::string maximum = is_signed ? std::to_string(sign_bit - 1) : "-1";
+        const std::string limit = bits == 64 && !is_signed ? "0x43F0000000000000"
+                                      : std::to_string(is_signed ? sign_bit : 2 * sign_bit) + ".0";
+        const std::string raw = next_tmp("f2l_bits");
+        const std::string magnitude = next_tmp("f2l_magnitude");
+        const std::string is_nan = next_tmp("f2l_nan");
+        const std::string converted = next_tmp("f2l_converted");
+        const std::string high = next_tmp("f2l_high");
+        const std::string low = next_tmp("f2l_low");
+        const std::string capped = next_tmp("f2l_capped");
+        const std::string floored = next_tmp("f2l_floored");
+        const std::string out = next_tmp("f2l");
+        // The NaN test is on the bits, which no floating-point mode can fold away.
+        os << "  " << raw << " = bitcast float " << value << " to i32\n";
+        os << "  " << magnitude << " = and i32 " << raw << ", 2147483647\n";
+        os << "  " << is_nan << " = icmp ugt i32 " << magnitude << ", 2139095040\n";
+        os << "  " << converted << " = " << (is_signed ? "fptosi" : "fptoui") << " float " << value
+           << " to " << type << "\n";
+        os << "  " << high << " = fcmp oge float " << value << ", " << limit << "\n";
+        os << "  " << low << " = fcmp olt float " << value << ", "
+           << (is_signed ? "-" + limit : "0.0") << "\n";
+        os << "  " << capped << " = select i1 " << high << ", " << type << " " << maximum
+           << ", " << type << " " << converted << "\n";
+        os << "  " << floored << " = select i1 " << low << ", " << type << " " << minimum
+           << ", " << type << " " << capped << "\n";
+        os << "  " << out << " = select i1 " << is_nan << ", " << type << " "
+           << (bits == 64 ? "-9223372036854775808" : "0") << ", " << type << " " << floored << "\n";
+        return out;
+    }
+
+    // cvt.{rmi,rpi}.<int>.f32 of a subnormal `value` (the unrounded source) is
+    // -1 or 1 away from zero, as floor and ceil say, but the GPU flushes the
+    // operand of floor and ceil to zero; `converted` is kept for every other
+    // value. (.ftz flushes the operand, so it does not come here, and neither
+    // does an unsigned rmi: a negative subnormal saturates to the 0 it gets.)
+    std::string emit_f32_subnormal_to_integer(std::ostringstream& os, const std::string& value,
+                                              const std::string& converted, int dst_bits,
+                                              bool rounds_down) {
+        const std::string raw = next_tmp("f2i_sub_bits");
+        const std::string magnitude = next_tmp("f2i_sub_magnitude");
+        const std::string nonzero = next_tmp("f2i_sub_nonzero");
+        const std::string small = next_tmp("f2i_sub_small");
+        const std::string subnormal = next_tmp("f2i_subnormal");
+        const std::string negative = next_tmp("f2i_sub_negative");
+        const std::string away = next_tmp("f2i_sub_away");
+        const std::string out = next_tmp("f2i_sub");
+        const std::string type = llvm_int_type(dst_bits);
+        os << "  " << raw << " = bitcast float " << value << " to i32\n";
+        os << "  " << magnitude << " = and i32 " << raw << ", 2147483647\n";
+        os << "  " << nonzero << " = icmp ne i32 " << magnitude << ", 0\n";
+        os << "  " << small << " = icmp ult i32 " << magnitude << ", 8388608\n";
+        os << "  " << subnormal << " = and i1 " << nonzero << ", " << small << "\n";
+        os << "  " << negative << " = icmp slt i32 " << raw << ", 0\n";
+        // floor: -1 for a negative one, 0 for a positive one; ceil: 1 for a
+        // positive one, 0 for a negative one.
+        if (rounds_down) {
+            os << "  " << away << " = select i1 " << negative << ", " << type << " -1, " << type
+               << " 0\n";
+        } else {
+            os << "  " << away << " = select i1 " << negative << ", " << type << " 0, " << type
+               << " 1\n";
+        }
+        os << "  " << out << " = select i1 " << subnormal << ", " << type << " " << away << ", "
+           << type << " " << converted << "\n";
+        return out;
+    }
+
     // Split IEEE-754 binary64 bits into a Dekker FP32 pair, keeping the residual.
     //
     //   hi = roundToNearestEven_f32(x)
@@ -4488,6 +4561,7 @@ class GenericLlvmEmitter {
         // returned their argument unrounded. Apply the rounding to the source
         // before any width conversion; for a float->int destination the later
         // fptosi/fptoui truncation is then already correct.
+        const std::string unrounded_source = src_value.ir;
         if (cvt.src.kind == PtxTypeSpec::Kind::kFloat && !src_value.ir.empty()) {
             const std::string fty_src = (cvt.src.bits == 16)   ? "half"
                                         : (cvt.src.bits == 32) ? "float"
@@ -4551,11 +4625,29 @@ class GenericLlvmEmitter {
                 }
                 dst_value.ir = t;
             } else if (cvt.src.kind == PtxTypeSpec::Kind::kFloat) {
-                const std::string t = next_tmp("fptoi");
-                os << "  " << t << " = " << (cvt.dst.is_signed ? "fptosi " : "fptoui ")
-                   << (cvt.src.bits == 32 ? "float " : "double ") << src_value.ir << " to "
-                   << llvm_int_type(cvt.dst.bits) << "\n";
-                dst_value.ir = t;
+                // An f16 is converted as the f32 it widens to exactly (it was
+                // emitted as a double, which no Metal compiler takes).
+                std::string value = src_value.ir;
+                if (cvt.src.bits == 16) {
+                    value = next_tmp("fptoi_single");
+                    os << "  " << value << " = fpext half " << src_value.ir << " to float\n";
+                }
+                if (cvt.src.bits != 64) {
+                    dst_value.ir = emit_float_to_integer(os, value, cvt.dst.bits, cvt.dst.is_signed);
+                } else {
+                    const std::string t = next_tmp("fptoi");
+                    os << "  " << t << " = " << (cvt.dst.is_signed ? "fptosi " : "fptoui ")
+                       << "double " << value << " to "
+                       << llvm_int_type(cvt.dst.bits) << "\n";
+                    dst_value.ir = t;
+                }
+                const bool rounds_down = instr.opcode.find(".rmi.") != std::string::npos;
+                if (cvt.src.bits == 32 && instr.opcode.find(".ftz.") == std::string::npos &&
+                    ((rounds_down && cvt.dst.is_signed) ||
+                     instr.opcode.find(".rpi.") != std::string::npos)) {
+                    dst_value.ir = emit_f32_subnormal_to_integer(os, unrounded_source, dst_value.ir,
+                                                                 cvt.dst.bits, rounds_down);
+                }
             } else if (cvt.src.kind == PtxTypeSpec::Kind::kPred) {
                 const std::string t = next_tmp("pred2int");
                 os << "  " << t << " = zext i1 " << src_value.ir << " to " << llvm_int_type(cvt.dst.bits) << "\n";

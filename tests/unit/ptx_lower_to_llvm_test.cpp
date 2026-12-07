@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -2210,6 +2211,75 @@ $L_done:
             return 1;
         }
     }
+
+    // f32 and f16 -> integer as PTX's cvt converts them: a 64-bit destination
+    // saturates and takes a NaN to 1 << 63 (the GPU's conversion does neither),
+    // an f16 source is the f32 it widens to (it was a double, which no Metal
+    // compiler takes), and rmi and rpi classify a subnormal f32 on its bits
+    // (the GPU flushes the operand of floor and ceil), unless .ftz flushes it
+    // or the GPU's result is right anyway (an unsigned rmi saturates to 0).
+    struct FloatToIntegerCase {
+        const char* instructions;
+        std::vector<const char*> present;
+        std::vector<const char*> absent;
+    };
+    const std::vector<FloatToIntegerCase> float_to_integer_cases = {
+        {"cvt.rni.s64.f32 %rd2, %r1;",
+         {"f2l_nan", "i64 9223372036854775807", "i64 -9223372036854775808"},
+         {"f2i_subnormal"}},
+        {"cvt.rzi.u64.f32 %rd2, %r1;", {"f2l_nan", "f2l_capped", "i64 -1,"}, {"f2i_subnormal"}},
+        {"cvt.rpi.u64.f16 %rd2, %rs1;", {"fpext half", "f2l_nan"}, {"double", "f2i_subnormal"}},
+        {"cvt.rzi.s32.f16 %r2, %rs1; cvt.s64.s32 %rd2, %r2;", {"fpext half", "i32 2147483647,"},
+         {"double"}},
+        {"cvt.rmi.s32.f32 %r2, %r1; cvt.s64.s32 %rd2, %r2;", {"f2i_subnormal", "f2l_nan"}, {}},
+        {"cvt.rpi.u16.f32 %rs2, %r1; cvt.u64.u16 %rd2, %rs2;", {"f2i_subnormal"}, {}},
+        {"cvt.rmi.s64.f32 %rd2, %r1;", {"f2i_subnormal", "f2l_nan"}, {}},
+        {"cvt.rmi.u32.f32 %r2, %r1; cvt.u64.u32 %rd2, %r2;", {"i32 -1,"}, {"f2i_subnormal"}},
+        {"cvt.rmi.ftz.s32.f32 %r2, %r1; cvt.s64.s32 %rd2, %r2;", {"i32 2147483647,"},
+         {"f2i_subnormal"}},
+        {"cvt.rpi.ftz.s64.f32 %rd2, %r1;", {"f2l_nan"}, {"f2i_subnormal"}},
+    };
+    bool float_to_integer_ok = true;
+    for (const FloatToIntegerCase& test : float_to_integer_cases) {
+        const std::string float_to_integer_ptx = std::string(R"PTX(
+.version 8.0
+.target sm_80
+.visible .entry float_to_integer(.param .u64 out)
+{
+    .reg .b16 %rs<4>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [out];
+    ld.global.u32 %r1, [%rd1];
+    cvt.u16.u32 %rs1, %r1;
+    )PTX") + test.instructions + R"PTX(
+    st.global.u64 [%rd1], %rd2;
+    ret;
+}
+)PTX";
+        cumetal::ptx::LowerToLlvmOptions float_to_integer_options;
+        float_to_integer_options.entry_name = "float_to_integer";
+        float_to_integer_options.strict = true;
+        const auto float_to_integer_lowered =
+            cumetal::ptx::lower_ptx_to_llvm_ir(float_to_integer_ptx, float_to_integer_options);
+        const std::string label = std::string("float -> integer conversion lowers: ") + test.instructions;
+        if (!expect(float_to_integer_lowered.ok, label.c_str())) {
+            std::fprintf(stderr, "  error: %s\n", float_to_integer_lowered.error.c_str());
+            float_to_integer_ok = false;
+            continue;
+        }
+        for (const char* needle : test.present) {
+            float_to_integer_ok &=
+                expect(contains(float_to_integer_lowered.llvm_ir, needle),
+                       (std::string(test.instructions) + " lowers with " + needle).c_str());
+        }
+        for (const char* needle : test.absent) {
+            float_to_integer_ok &=
+                expect(!contains(float_to_integer_lowered.llvm_ir, needle),
+                       (std::string(test.instructions) + " lowers without " + needle).c_str());
+        }
+    }
+    if (!float_to_integer_ok) return 1;
 
     const std::string ieee64_ptx = R"PTX(
 .version 8.0
