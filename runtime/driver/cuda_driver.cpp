@@ -87,6 +87,7 @@ struct CachedSidecar {
 };
 
 struct CUmod_st {
+    CUcontext owner = nullptr;
     std::string metallib_path;
     bool owns_metallib_path = false;
     // The ABI of each metallib of a packed image or of a JIT module, read before the module is published: the driver
@@ -600,7 +601,9 @@ bool is_valid_module_locked(const DriverState& state, CUmodule module) {
 }
 
 CUresult create_module_from_path(const std::string& path, bool owns_path, CUmodule* out_module,
-                                 std::optional<std::map<std::string, AbiRecords>> abi = std::nullopt) {
+                                 std::optional<std::map<std::string, AbiRecords>> abi = std::nullopt,
+                                 const cumetal::ptx::ModuleInfo* jit_module = nullptr,
+                                 const std::map<std::string, std::string>& entry_paths = {}) {
     if (out_module == nullptr) {
         return CUDA_ERROR_INVALID_VALUE;
     }
@@ -608,22 +611,59 @@ CUresult create_module_from_path(const std::string& path, bool owns_path, CUmodu
         return CUDA_ERROR_INVALID_IMAGE;
     }
 
-    auto* loaded = new (std::nothrow) CUmod_st{};
+    std::unique_ptr<CUmod_st> loaded(new (std::nothrow) CUmod_st{});
     if (loaded == nullptr) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     loaded->metallib_path = path;
     loaded->owns_metallib_path = owns_path;
     loaded->abi = std::move(abi);
-
-    DriverState& state = driver_state();
-    {
-        std::lock_guard<std::mutex> lock(state.mutex);
-        state.modules.insert(loaded);
+    loaded->entry_metallibs = entry_paths;
+    if (jit_module != nullptr) {
+        for (const auto& entry : jit_module->entries) loaded->entry_names.push_back(entry.name);
+        loaded->entry_names_known = true;
     }
 
-    *out_module = loaded;
+    DriverState& state = driver_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!has_current_context_locked(state)) return CUDA_ERROR_INVALID_CONTEXT;
+    loaded->owner = g_current_context;
+    state.modules.insert(loaded.get());
+    *out_module = loaded.release();
     return CUDA_SUCCESS;
+}
+
+void detach_module_locked(DriverState& state, CUmodule module) {
+    for (CUfunction function : module->functions) state.functions.erase(function);
+    state.modules.erase(module);
+}
+
+// Detached handles are no longer visible. Runtime synchronization and filesystem I/O must run without the driver lock.
+// The handles are gone whatever happens here, so a failure is reported and not returned: a caller could not retry it.
+void release_module(CUmodule module) {
+    for (CUfunction function : module->functions) delete function;
+    for (const auto& [name, storage] : module->global_storage) {
+        const cudaError_t freed = cudaFree(storage.first);
+        if (freed != cudaSuccess) {
+            std::fprintf(stderr, "cumetal: cannot free the storage of module global %s: %s\n", name.c_str(),
+                         cudaGetErrorString(freed));
+        }
+    }
+    const auto remove_file = [](const std::string& path) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        if (ec) std::fprintf(stderr, "cumetal: cannot remove %s: %s\n", path.c_str(), ec.message().c_str());
+    };
+    if (module->owns_metallib_path) {
+        remove_file(module->metallib_path);
+        remove_file(module->metallib_path + ".cumetal-abi");
+        for (const auto& entry : module->entry_metallibs) {
+            if (entry.second == module->metallib_path) continue;
+            remove_file(entry.second);
+            remove_file(entry.second + ".cumetal-abi");
+        }
+    }
+    delete module;
 }
 
 bool parse_metallib_size(const void* image, std::size_t* out_size) {
@@ -1496,8 +1536,13 @@ CUctx_st* primary_context_locked(DriverState& state) {
     return state.runtime_primary_context;
 }
 
-// Takes CTX out of the driver's state; the caller deletes it once the lock is released.
-void detach_context_locked(DriverState& state, CUcontext ctx) {
+// Takes CTX, and the modules that it owns, out of the driver's state; finish_context_destroy releases them.
+std::vector<CUmodule> detach_context_locked(DriverState& state, CUcontext ctx) {
+    std::vector<CUmodule> owned;
+    for (CUmodule module : state.modules) {
+        if (module->owner == ctx) owned.push_back(module);
+    }
+    for (CUmodule module : owned) detach_module_locked(state, module);
     state.contexts.erase(ctx);
     if (state.runtime_primary_context == ctx) {
         state.runtime_primary_context = nullptr;
@@ -1508,6 +1553,13 @@ void detach_context_locked(DriverState& state, CUcontext ctx) {
         g_current_context = nullptr;
         g_context_stack.clear();
     }
+    return owned;
+}
+
+// Without the driver lock: releasing a module synchronizes the device and removes files.
+void finish_context_destroy(CUcontext ctx, const std::vector<CUmodule>& owned) {
+    for (CUmodule module : owned) release_module(module);
+    delete ctx;
 }
 
 }  // namespace
@@ -1871,15 +1923,15 @@ CUresult cuCtxDestroy(CUcontext ctx) {
     }
 
     DriverState& state = driver_state();
+    std::vector<CUmodule> owned;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         if (state.contexts.find(ctx) == state.contexts.end()) {
             return CUDA_ERROR_INVALID_CONTEXT;
         }
-        detach_context_locked(state, ctx);
+        owned = detach_context_locked(state, ctx);
     }
-
-    delete ctx;
+    finish_context_destroy(ctx, owned);
     return CUDA_SUCCESS;
 }
 
@@ -1968,6 +2020,7 @@ CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
     if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
     DriverState& state = driver_state();
     CUcontext primary = nullptr;
+    std::vector<CUmodule> owned;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         if (state.primary_retains == 0 || --state.primary_retains != 0 || state.runtime_holds_primary ||
@@ -1975,9 +2028,9 @@ CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
             return CUDA_SUCCESS;
         }
         primary = state.runtime_primary_context;
-        detach_context_locked(state, primary);
+        owned = detach_context_locked(state, primary);
     }
-    delete primary;
+    finish_context_destroy(primary, owned);
     return CUDA_SUCCESS;
 }
 
@@ -1998,19 +2051,20 @@ CUresult cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) {
     return CUDA_SUCCESS;
 }
 
-// Destroys the primary context whatever its count: a later retain gets a new one, and releases of earlier retains do
-// nothing (CUDA keeps them safe after a reset).
+// Destroys the primary context, and what it owns, whatever its count: a later retain gets a new one, and releases of
+// earlier retains do nothing (CUDA keeps them safe after a reset).
 CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
     if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
     DriverState& state = driver_state();
     CUcontext primary = nullptr;
+    std::vector<CUmodule> owned;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         primary = state.runtime_primary_context;
         if (primary == nullptr) return CUDA_SUCCESS;
-        detach_context_locked(state, primary);
+        owned = detach_context_locked(state, primary);
     }
-    delete primary;
+    finish_context_destroy(primary, owned);
     return CUDA_SUCCESS;
 }
 
@@ -2529,11 +2583,12 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
         std::map<std::string, std::string> entry_metallibs;
         PtxJitFailure failure;
         if (emit_ptx_to_temp_metallib(ptx_text, &compiled_metallib_path, &failure, &entry_metallibs)) {
+            const auto parsed = cumetal::ptx::parse_ptx(ptx_text);
             std::map<std::string, AbiRecords> abi;
             CUresult load_status = read_jit_abi(compiled_metallib_path, entry_metallibs, &abi);
             if (load_status == CUDA_SUCCESS) {
-                load_status = create_module_from_path(compiled_metallib_path, /*owns_path=*/true, module,
-                                                      std::move(abi));
+                load_status = create_module_from_path(compiled_metallib_path, true, module, std::move(abi),
+                                                      parsed.ok ? &parsed.module : nullptr, entry_metallibs);
             }
             if (load_status != CUDA_SUCCESS) {
                 std::error_code ec;
@@ -2545,13 +2600,6 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
                     std::filesystem::remove(path + ".cumetal-abi", ec);
                 }
                 return load_status;
-            }
-            (*module)->entry_metallibs = std::move(entry_metallibs);
-            const cumetal::ptx::ParseResult parsed = cumetal::ptx::parse_ptx(ptx_text);
-            if (parsed.ok) {
-                for (const auto& entry : parsed.module.entries)
-                    (*module)->entry_names.push_back(entry.name);
-                (*module)->entry_names_known = true;
             }
             return load_status;
         }
@@ -2622,53 +2670,15 @@ CUresult cuModuleUnload(CUmodule module) {
     }
 
     DriverState& state = driver_state();
-    std::string owned_path;
-    bool remove_owned_path = false;
-    std::vector<std::string> owned_entry_paths;
-    std::vector<void*> released_globals;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         if (!is_valid_module_locked(state, module)) {
             return CUDA_ERROR_INVALID_VALUE;
         }
 
-        for (CUfunc_st* function : module->functions) {
-            state.functions.erase(function);
-            delete function;
-        }
-        module->functions.clear();
-        for (const auto& [name, storage] : module->global_storage) {
-            (void)name;
-            released_globals.push_back(storage.first);
-        }
-        module->global_storage.clear();
-        if (module->owns_metallib_path) {
-            owned_path = module->metallib_path;
-            remove_owned_path = true;
-        }
-        for (const auto& [name, path] : module->entry_metallibs) {
-            (void)name;
-            if (path != module->metallib_path) owned_entry_paths.push_back(path);
-        }
-        state.modules.erase(module);
+        detach_module_locked(state, module);
     }
-
-    // Module-owned device-global storage dies with the module, exactly as a
-    // registered `__device__` variable does when its fat binary unregisters.
-    for (void* storage : released_globals) cudaFree(storage);
-
-    delete module;
-    // A metallib that the driver compiled has its ABI sidecar beside it, as every entry's metallib has.
-    if (remove_owned_path) {
-        std::error_code ec;
-        std::filesystem::remove(owned_path, ec);
-        std::filesystem::remove(owned_path + ".cumetal-abi", ec);
-    }
-    for (const std::string& path : owned_entry_paths) {
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
-        std::filesystem::remove(path + ".cumetal-abi", ec);
-    }
+    release_module(module);
     return CUDA_SUCCESS;
 }
 

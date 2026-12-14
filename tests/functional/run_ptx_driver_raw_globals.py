@@ -23,6 +23,14 @@ value, and what it cannot say must stop the load, not be left out of a module th
    means no globals, a sidecar that cannot be staged fails the load. A prebuilt metallib whose sidecar is unreadable
    (as cumetalc wrote it for a global over the limit) hands out no function, also none that uses no global, whose
    launch would guess its argument count.
+5. Lookups and lifetimes. A kernel that calls a helper keeps its global; a bare image and two packed images of the same
+   code keep their own ABIs, and an image with invalid metadata publishes no file; cumetalc's legacy backend refuses a
+   kernel whose global its sidecar cannot describe. A JIT module's ABI is read before the module is published, so its
+   kernels and globals do not depend on the sidecars in $TMPDIR; a caller's metallib is read where it is used (a
+   sidecar corrupted after the function lookup fails cuModuleGetGlobal), and two threads look up its function and its
+   global together. Destroying a context unloads the modules that it owns (their storage, handles and JIT files) and
+   no others, releasing the primary context leaves the current context's modules alone, and an unload whose files
+   cannot be removed still succeeds and says so.
 """
 from __future__ import annotations
 
@@ -636,6 +644,88 @@ def check_image_isolation():
         api('cuModuleUnload', [ptr], bare)
 
 
+def check_context_modules(survivor):
+    invalid_value = 1  # CUDA_ERROR_INVALID_VALUE is the driver's rejected-handle/address result.
+    with tempfile.TemporaryDirectory() as work, environment(TMPDIR=work, CUMETAL_CACHE_DIR=work + '/cache',
+                                                            CUMETAL_PTX_BACKEND='cumetal-ir'):
+        def jit_files():
+            return set(Path(work).glob('cumetal-driver-*'))
+
+        status, live = load_ptx(NO_ARGUMENTS)
+        expect(status == SUCCESS, 'surviving module failed to load')
+        live_files = jit_files()
+        owner = ptr()
+        api('cuCtxCreate', [c.POINTER(ptr), u32, c.c_int], c.byref(owner), 0, 0)
+        api('cuCtxSetCurrent', [ptr], owner)
+        status, owned = load_ptx(NO_ARGUMENTS)
+        expect(status == SUCCESS, 'owned module failed to load')
+        handle = function(owned, 'zbump')
+        (address, value), _ = global_bytes(owned, 'zcounter', 4)
+        expect(value == struct.pack('<I', 41), 'wrong initial bytes')
+        new_files = jit_files() - live_files
+        expect({p.suffix for p in new_files} >= {'.metallib', '.cumetal-abi'}, 'no owned JIT files')
+
+        source = next(p for p in new_files if p.suffix == '.metallib')
+        external = Path(work) / 'caller.metallib'
+        external.write_bytes(source.read_bytes())
+        external_abi = Path(str(external) + '.cumetal-abi')
+        external_abi.write_bytes(Path(str(source) + '.cumetal-abi').read_bytes())
+        path_module = ptr()
+        api('cuModuleLoad', [c.POINTER(ptr), c.c_char_p], c.byref(path_module), os.fsencode(external))
+        status, packed = load_packed(external.read_bytes(), external_abi.read_bytes())
+        expect(status == SUCCESS, 'packed module failed to load')
+        cached = [p for p in (Path(work) / 'cache').rglob('*') if p.is_file()]
+        expect(bool(cached), 'no staged packed image')
+
+        api('cuCtxSetCurrent', [ptr], survivor)
+        api('cuCtxDestroy', [ptr], owner)
+        expect(jit_files() == live_files, 'context destruction did not remove exactly its own JIT files')
+        expect(all(p.is_file() for p in [external, external_abi, *cached]), 'caller or cache file was removed')
+        api('cuMemGetAddressRange', [c.POINTER(u64), c.POINTER(c.c_size_t), u64], None,
+            c.byref(c.c_size_t()), address, expected=invalid_value)
+        api('cuFuncGetAttribute', [c.POINTER(c.c_int), c.c_int, ptr], c.byref(c.c_int()), 0, handle,
+            expected=invalid_value)
+        for module in (owned, path_module, packed):
+            api('cuModuleUnload', [ptr], module, expected=invalid_value)
+        # Releasing the primary context leaves the current context, and the modules it owns, alone.
+        primary = ptr()
+        api('cuDevicePrimaryCtxRetain', [c.POINTER(ptr), c.c_int], c.byref(primary), 0)
+        expect(primary.value not in (None, survivor.value), 'the primary context is the current one')
+        api('cuDevicePrimaryCtxRelease', [c.c_int], 0)
+        launch(function(live, 'zbump'), parameters=False)
+        (_, value), _ = global_bytes(live, 'zcounter', 4)
+        expect(value == struct.pack('<I', 42), 'surviving module no longer works')
+        api('cuModuleUnload', [ptr], live)
+        expect(not jit_files(), 'explicit unload left JIT files')
+
+
+def check_release_failures(survivor):
+    # The handles are gone whatever happens to a module's files: a file that cannot be removed is reported, and
+    # cuModuleUnload and cuCtxDestroy still succeed (an error would ask for a retry that could not be made).
+    with tempfile.TemporaryDirectory() as work, environment(TMPDIR=work, CUMETAL_PTX_BACKEND='cumetal-ir'):
+        status, module = load_ptx(NO_ARGUMENTS)
+        expect(status == SUCCESS, f'JIT module did not load ({status})')
+        owner = ptr()
+        api('cuCtxCreate', [c.POINTER(ptr), u32, c.c_int], c.byref(owner), 0, 0)
+        api('cuCtxSetCurrent', [ptr], owner)
+        status, owned = load_ptx(NO_ARGUMENTS)
+        expect(status == SUCCESS, f'JIT module of the second context did not load ({status})')
+        api('cuCtxSetCurrent', [ptr], survivor)
+        files = list(Path(work).glob('cumetal-driver-*'))
+        expect(len(files) >= 4, f'expected a metallib and a sidecar for each of the two modules: {files}')
+        os.chmod(work, 0o555)  # the JIT files cannot be removed
+        try:
+            with captured_stderr() as seen:
+                api('cuModuleUnload', [ptr], module)
+                api('cuCtxDestroy', [ptr], owner)
+        finally:
+            os.chmod(work, 0o755)
+        expect(all(p.name in seen[0] and p.exists() for p in files),
+               f'the files left behind were not reported:\n{seen[0]}')
+        for handle in (module, owned):
+            api('cuModuleUnload', [ptr], handle, expected=1)  # CUDA_ERROR_INVALID_VALUE: the handles are gone
+
+
 def check_sidecar_capacity(out):
     # 64 kernels with a block of 64 tokens: 4,096 tokens before the header. One kernel with one global less and two
     # arguments more makes 4,097 (the reader used to refuse the whole file at that point).
@@ -749,6 +839,8 @@ def main():
     check_image_isolation()
     check_path_lookups(context)
     check_jit_abi_in_memory()
+    check_context_modules(context)
+    check_release_failures(context)
     check_offline_legacy_global(build)
     check_limits(out)
     check_offline_limits(build)
