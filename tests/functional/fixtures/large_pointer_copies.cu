@@ -44,6 +44,10 @@ __global__ void read_table(const unsigned long long* table, int* out, int phase)
         out[i] = *reinterpret_cast<const int*>(table[i]);
 }
 
+__global__ void check_pointer(const unsigned long long* table, const int* expected, int* out) {
+    *out = *table == reinterpret_cast<unsigned long long>(expected);
+}
+
 static int fail(const char* what) {
     std::printf("FAIL: %s\n", what);
     return 1;
@@ -169,6 +173,20 @@ int main() {
                 return 1;
             }
     }
+
+    // Pinned H2D must relocate embedded public pointers on the stream, not just copy their bytes.
+    int** pinned_table = nullptr;
+    if (cudaHostAlloc(reinterpret_cast<void**>(&pinned_table), sizeof(*pinned_table), 0) != cudaSuccess)
+        return fail("allocate pinned pointer");
+    *pinned_table = pinned + 1;
+    if (cudaMemcpyAsync(table, pinned_table, sizeof(*pinned_table), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+        return fail("upload pinned pointer");
+    check_pointer<<<1, 1, 0, stream>>>(table, pinned_dev + 1, out);
+    int matches = 0;
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess ||
+        cudaMemcpy(&matches, out, sizeof(matches), cudaMemcpyDeviceToHost) != cudaSuccess || matches != 1)
+        return fail("relocate pinned pointer");
+    if (cudaFreeHost(pinned_table) != cudaSuccess) return fail("free pinned pointer");
 
     std::printf("PASS: embedded pointers survive large copies\n");
     return 0;

@@ -18,7 +18,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -35,6 +37,37 @@ bool expect(bool condition, const char* what) {
 
 void sleep_host_fn(void*) {
     std::this_thread::sleep_for(std::chrono::milliseconds(kDelayMs));
+}
+
+// Far longer than the main thread needs to submit the copy, and short enough that a stream which waits for the
+// producer stays within the GPU's command buffer timeout (a 5 s wait ran into it).
+constexpr auto kSubmitTimeout = std::chrono::seconds(1);
+
+struct Producer {
+    std::future<void> submitted;
+    std::uint32_t* word;
+};
+
+void produce(void* data) {
+    auto& producer = *static_cast<Producer*>(data);
+    // Bounded: a runtime that holds the copy until this function returns must still finish (its copy reads 7).
+    (void)producer.submitted.wait_for(kSubmitTimeout);
+    *producer.word = 7;
+}
+
+// A pinned source is read when the copy runs, after the work queued before it: the producer that precedes the copy on
+// the stream writes 7 only once the copy has been submitted, so a source read at submission is still 0.
+bool check_pinned_source(cudaStream_t stream, void* device, std::uint32_t* word) {
+    *word = 0;
+    std::promise<void> submitted;
+    Producer producer{submitted.get_future(), word};
+    if (!expect(cudaLaunchHostFunc(stream, produce, &producer) == cudaSuccess, "enqueue pinned producer")) return false;
+    const auto copied = cudaMemcpyAsync(device, word, sizeof(*word), cudaMemcpyHostToDevice, stream);
+    submitted.set_value();
+    if (!expect(cudaStreamSynchronize(stream) == cudaSuccess && copied == cudaSuccess, "pinned copy")) return false;
+    std::uint32_t result = 0;
+    return expect(cudaMemcpy(&result, device, sizeof(result), cudaMemcpyDeviceToHost) == cudaSuccess && result == 7,
+                  "pinned H2D must read the preceding stream producer's value");
 }
 
 bool all_bytes_equal(const std::uint8_t* bytes, std::size_t count, std::uint8_t value) {
@@ -177,7 +210,18 @@ int main() {
                     "D2H copy into pinned memory is complete after stream synchronisation")) {
             return 1;
         }
+        if (!check_pinned_source(stream, dev2, static_cast<std::uint32_t*>(pinned) + 1)) return 1;
         if (!expect(cudaFreeHost(pinned) == cudaSuccess, "cudaFreeHost")) return 1;
+    }
+    {
+        const long page = sysconf(_SC_PAGESIZE);
+        void* host = nullptr;
+        if (!expect(page > 0 && posix_memalign(&host, page, page) == 0, "allocate page-aligned memory")) return 1;
+        if (!expect(cudaHostRegister(host, page, cudaHostRegisterDefault) == cudaSuccess,
+                    "cudaHostRegister")) return 1;
+        if (!check_pinned_source(stream, dev2, static_cast<std::uint32_t*>(host) + 1)) return 1;
+        if (!expect(cudaHostUnregister(host) == cudaSuccess, "cudaHostUnregister")) return 1;
+        std::free(host);
     }
 
     // The scenario that corrupted the heap: copy into a temporary, free it

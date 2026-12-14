@@ -3941,7 +3941,7 @@ cudaError_t cudaMemcpyAsync(void* dst,
     // Uninitialized storage: a zero-filled vector cost as much as the copy
     // itself in unoptimized builds.
     std::shared_ptr<std::uint8_t[]> staged_h2d;
-    if (count > 0 && fixup == PointerFixup::kToDevice) {
+    if (count > 0 && fixup == PointerFixup::kToDevice && is_pageable_host_memory(src)) {
         staged_h2d.reset(new std::uint8_t[count]);
         copy_with_pointer_fixup(staged_h2d.get(), host_src, count, CopyFixup::kRelocate);
     }
@@ -3955,6 +3955,8 @@ cudaError_t cudaMemcpyAsync(void* dst,
             if (count == 0) return;
             if (staged_h2d != nullptr) {
                 copy_with_pointer_fixup(host_dst, staged_h2d.get(), count, CopyFixup::kNone);
+            } else if (fixup == PointerFixup::kToDevice) {
+                copy_with_pointer_fixup(host_dst, host_src, count, CopyFixup::kRelocate);
             } else if (fixup == PointerFixup::kToHost) {
                 copy_with_pointer_fixup(host_dst, host_src, count, CopyFixup::kRestore);
             } else {
