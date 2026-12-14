@@ -149,6 +149,42 @@ int main() {
         return 1;
     }
 
+    // The device has one primary context, counted: each retain returns it, a release that is not the last keeps it,
+    // and the last one destroys it and nothing else, also when another context is current.
+    CUcontext primary = nullptr;
+    CUcontext retained_again = nullptr;
+    if (cuDevicePrimaryCtxRetain(&primary, device) != CUDA_SUCCESS || primary == nullptr ||
+        cuDevicePrimaryCtxRetain(&retained_again, device) != CUDA_SUCCESS || retained_again != primary ||
+        primary == ctx1 || primary == ctx2 || primary == ctx3) {
+        std::fprintf(stderr, "FAIL: cuDevicePrimaryCtxRetain should return the one primary context\n");
+        return 1;
+    }
+    int active = -1;
+    if (cuDevicePrimaryCtxGetState(device, nullptr, &active) != CUDA_SUCCESS || active != 1) {
+        std::fprintf(stderr, "FAIL: a retained primary context should be active\n");
+        return 1;
+    }
+    if (cuDevicePrimaryCtxRelease(device) != CUDA_SUCCESS || cuCtxSetCurrent(primary) != CUDA_SUCCESS ||
+        cuCtxSetCurrent(ctx1) != CUDA_SUCCESS) {
+        std::fprintf(stderr, "FAIL: a release that is not the last should keep the primary context\n");
+        return 1;
+    }
+    if (cuDevicePrimaryCtxRelease(device) != CUDA_SUCCESS || cuCtxGetCurrent(&current) != CUDA_SUCCESS ||
+        current != ctx1 || cuCtxGetDevice(&current_device) != CUDA_SUCCESS) {
+        std::fprintf(stderr, "FAIL: releasing the primary context should leave the current context alone\n");
+        return 1;
+    }
+    if (cuCtxSetCurrent(primary) != CUDA_ERROR_INVALID_CONTEXT ||
+        cuDevicePrimaryCtxGetState(device, nullptr, &active) != CUDA_SUCCESS || active != 0) {
+        std::fprintf(stderr, "FAIL: the last release should destroy the primary context\n");
+        return 1;
+    }
+    if (cuDevicePrimaryCtxRelease(device) != CUDA_SUCCESS || cuCtxGetCurrent(&current) != CUDA_SUCCESS ||
+        current != ctx1) {
+        std::fprintf(stderr, "FAIL: a release without a retain should change nothing\n");
+        return 1;
+    }
+
     if (cuCtxDestroy(ctx2) != CUDA_SUCCESS) {
         std::fprintf(stderr, "FAIL: cuCtxDestroy(ctx2) failed\n");
         return 1;

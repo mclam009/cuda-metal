@@ -172,7 +172,11 @@ struct DriverState {
     std::unordered_map<CUmemGenericAllocationHandle, VmmHandleRecord> vmm_handles;
     std::unordered_map<CUdeviceptr, VmmReservationRecord> vmm_reservations;
     CUmemGenericAllocationHandle next_vmm_handle = 1;
+    // The device's primary context, which the runtime API and cuDevicePrimaryCtxRetain share. It lives while it is
+    // retained, and for good once cudaSetDevice activated it (CUDA's runtime holds a reference to it too).
     CUctx_st* runtime_primary_context = nullptr;
+    unsigned int primary_retains = 0;
+    bool runtime_holds_primary = false;
     unsigned int primary_ctx_flags = 0;
 };
 
@@ -1479,6 +1483,33 @@ bool valid_vmm_prop(const CUmemAllocationProp& prop) {
            prop.allocFlags.gpuDirectRDMACapable == 0 && prop.allocFlags.usage == 0;
 }
 
+// The device's primary context, made on first use with the flags of cuDevicePrimaryCtxSetFlags.
+CUctx_st* primary_context_locked(DriverState& state) {
+    if (state.runtime_primary_context == nullptr) {
+        auto* context = new (std::nothrow) CUctx_st{};
+        if (context == nullptr) return nullptr;
+        context->device = 0;
+        context->flags = state.primary_ctx_flags;
+        state.contexts.insert(context);
+        state.runtime_primary_context = context;
+    }
+    return state.runtime_primary_context;
+}
+
+// Takes CTX out of the driver's state; the caller deletes it once the lock is released.
+void detach_context_locked(DriverState& state, CUcontext ctx) {
+    state.contexts.erase(ctx);
+    if (state.runtime_primary_context == ctx) {
+        state.runtime_primary_context = nullptr;
+        state.primary_retains = 0;
+        state.runtime_holds_primary = false;
+    }
+    if (g_current_context == ctx) {
+        g_current_context = nullptr;
+        g_context_stack.clear();
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -1488,16 +1519,12 @@ int cumetalDriverRuntimeActivatePrimaryContext(int device) {
     DriverState& state = driver_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     state.initialized = true;
-    if (state.runtime_primary_context == nullptr) {
-        auto* context = new (std::nothrow) CUctx_st{};
-        if (context == nullptr) return 0;
-        context->device = device;
-        context->flags = state.primary_ctx_flags;
-        state.contexts.insert(context);
-        state.runtime_primary_context = context;
-    }
+    CUctx_st* primary = primary_context_locked(state);
+    if (primary == nullptr) return 0;
+    // As CUDA's runtime does, the runtime API keeps its reference: releases of driver retains do not destroy it.
+    state.runtime_holds_primary = true;
     if (g_current_context == nullptr) {
-        g_current_context = state.runtime_primary_context;
+        g_current_context = primary;
     }
     return 1;
 }
@@ -1849,14 +1876,7 @@ CUresult cuCtxDestroy(CUcontext ctx) {
         if (state.contexts.find(ctx) == state.contexts.end()) {
             return CUDA_ERROR_INVALID_CONTEXT;
         }
-        state.contexts.erase(ctx);
-        if (state.runtime_primary_context == ctx) {
-            state.runtime_primary_context = nullptr;
-        }
-        if (g_current_context == ctx) {
-            g_current_context = nullptr;
-            g_context_stack.clear();
-        }
+        detach_context_locked(state, ctx);
     }
 
     delete ctx;
@@ -1926,20 +1946,38 @@ CUresult cuCtxPopCurrent(CUcontext* pctx) {
     return CUDA_SUCCESS;
 }
 
-// Primary context — on Apple Silicon, the primary context *is* the only context.
-// Retain just creates a fresh context for device 0.
+// The primary context: one per device, shared with the runtime API and counted, as in CUDA. A retain makes it current
+// when the calling thread has none, as CuMetal's retain always did.
 CUresult cuDevicePrimaryCtxRetain(CUcontext* pctx, CUdevice dev) {
     if (pctx == nullptr) return CUDA_ERROR_INVALID_VALUE;
-    return cuCtxCreate(pctx, 0, dev);
+    if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+    DriverState& state = driver_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.initialized) return CUDA_ERROR_NOT_INITIALIZED;
+    CUctx_st* primary = primary_context_locked(state);
+    if (primary == nullptr) return CUDA_ERROR_OUT_OF_MEMORY;
+    ++state.primary_retains;
+    if (g_current_context == nullptr) g_current_context = primary;
+    *pctx = primary;
+    return CUDA_SUCCESS;
 }
 
-CUresult cuDevicePrimaryCtxRelease(CUdevice /*dev*/) {
-    // Destroy the current context if any; ignore errors (idempotent).
-    CUcontext ctx = nullptr;
-    cuCtxGetCurrent(&ctx);
-    if (ctx != nullptr) {
-        cuCtxDestroy(ctx);
+// The last release destroys the primary context, unless the runtime API holds it. It never destroys another context
+// for being current, and a release without a retain does nothing.
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
+    if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+    DriverState& state = driver_state();
+    CUcontext primary = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.primary_retains == 0 || --state.primary_retains != 0 || state.runtime_holds_primary ||
+            state.runtime_primary_context == nullptr) {
+            return CUDA_SUCCESS;
+        }
+        primary = state.runtime_primary_context;
+        detach_context_locked(state, primary);
     }
+    delete primary;
     return CUDA_SUCCESS;
 }
 
@@ -1948,7 +1986,7 @@ CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int* flags, int* acti
     DriverState& state = driver_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (flags != nullptr) *flags = state.primary_ctx_flags;
-    if (active != nullptr) *active = state.contexts.empty() ? 0 : 1;
+    if (active != nullptr) *active = state.runtime_primary_context != nullptr ? 1 : 0;
     return CUDA_SUCCESS;
 }
 
@@ -1960,14 +1998,19 @@ CUresult cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) {
     return CUDA_SUCCESS;
 }
 
+// Destroys the primary context whatever its count: a later retain gets a new one, and releases of earlier retains do
+// nothing (CUDA keeps them safe after a reset).
 CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
     if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
-    // Release current context, if any.
-    CUcontext ctx = nullptr;
-    cuCtxGetCurrent(&ctx);
-    if (ctx != nullptr) {
-        cuCtxDestroy(ctx);
+    DriverState& state = driver_state();
+    CUcontext primary = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        primary = state.runtime_primary_context;
+        if (primary == nullptr) return CUDA_SUCCESS;
+        detach_context_locked(state, primary);
     }
+    delete primary;
     return CUDA_SUCCESS;
 }
 
