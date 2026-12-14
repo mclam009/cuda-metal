@@ -32,8 +32,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Barrier
 
 ptr, u32, u64 = c.c_void_p, c.c_uint32, c.c_uint64
 
@@ -560,6 +562,55 @@ def tokens(text):
     return len(text.split()) - 1  # the header line is not a token of the records
 
 
+def check_jit_abi_in_memory():
+    # The ABI of a JIT module is read before it is published: its kernels and globals do not depend on the sidecars
+    # in $TMPDIR, which nothing else writes and which may be cleaned away while the process runs.
+    with tempfile.TemporaryDirectory() as work, environment(TMPDIR=work, CUMETAL_PTX_BACKEND='cumetal-ir'):
+        status, module = load_ptx(NO_ARGUMENTS)
+        expect(status == SUCCESS, f'JIT module with a global did not load ({status})')
+        sidecars = list(Path(work).glob('cumetal-driver-*.cumetal-abi'))
+        expect(bool(sidecars), 'the JIT wrote no sidecar')
+        for sidecar in sidecars:
+            sidecar.unlink()
+        (_, value), _ = global_bytes(module, 'zcounter', 4)
+        expect(value == struct.pack('<I', 41), f'a JIT global without its sidecar file reads {value.hex()}')
+        launch(function(module, 'zbump'), parameters=False)
+        (_, value), _ = global_bytes(module, 'zcounter', 4)
+        expect(value == struct.pack('<I', 42), f'a JIT kernel without its sidecar file left {value.hex()}')
+        api('cuModuleUnload', [ptr], module)
+
+
+def check_path_lookups(context):
+    with tempfile.TemporaryDirectory() as work:
+        image = Path(work) / 'prebuilt.metallib'
+        image.write_bytes(b'MTLB-prebuilt')
+        sidecar = image.with_suffix('.metallib.cumetal-abi')
+        abi = sidecar_text([('k', [], [('g', 4, 4, '07000000')])])
+        sidecar.write_text(abi)
+        module = ptr()
+        api('cuModuleLoad', [c.POINTER(ptr), c.c_char_p], c.byref(module), os.fsencode(image))
+        function(module, 'k')
+        sidecar.write_text(abi + 'kernel')
+        with captured_stderr():
+            global_bytes(module, 'g', 4, expected=INVALID_IMAGE)
+        sidecar.write_text(abi)
+        start = Barrier(2)
+
+        def lookups(functions):
+            api('cuCtxSetCurrent', [ptr], context)
+            start.wait(timeout=10)
+            for _ in range(32):
+                if functions:
+                    function(module, 'k')
+                else:
+                    (_, value), _ = global_bytes(module, 'g', 4)
+                    expect(value == b'\x07\0\0\0', 'wrong module global')
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lookups, (True, False)))
+        api('cuModuleUnload', [ptr], module)
+
+
 def check_image_isolation():
     # A bare image and two packed images carry the same code, but three different ABIs.
     code = b'MTLB' + bytes(12) + struct.pack('<Q', 64) + bytes(40)
@@ -696,6 +747,8 @@ def main():
     check_no_arguments(out)
     check_helper_global()
     check_image_isolation()
+    check_path_lookups(context)
+    check_jit_abi_in_memory()
     check_offline_legacy_global(build)
     check_limits(out)
     check_offline_limits(build)

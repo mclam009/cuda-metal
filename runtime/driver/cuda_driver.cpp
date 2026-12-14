@@ -19,6 +19,7 @@
 #include "module_cache.h"
 
 #include <dlfcn.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <atomic>
@@ -66,11 +67,34 @@ struct SidecarKernel {
     std::vector<DriverGlobalSymbol> globals;
 };
 
+// The ABI records of one metallib, shared by the lookups of its module.
+using AbiRecords = std::shared_ptr<const std::vector<SidecarKernel>>;
+
+// What a caller's sidecar file was when it was read: rewriting or replacing it changes at least one of these.
+struct SidecarStamp {
+    dev_t device = 0;
+    ino_t inode = 0;
+    off_t size = 0;
+    std::int64_t modified_ns = 0;
+    std::int64_t changed_ns = 0;
+    bool operator==(const SidecarStamp&) const = default;
+};
+
+struct CachedSidecar {
+    std::string metallib_path;
+    SidecarStamp stamp;
+    AbiRecords records;
+};
+
 struct CUmod_st {
     std::string metallib_path;
     bool owns_metallib_path = false;
-    // Packed images have an immutable ABI; path-loaded metallibs retain their on-disk sidecar semantics.
-    std::optional<std::vector<SidecarKernel>> image_abi;
+    // The ABI of each metallib of a packed image or of a JIT module, read before the module is published: the driver
+    // owns those files, so they cannot change and no lookup reads them again. Unset for a caller's metallib, whose
+    // sidecar is read where it is used and parsed again when it changes on disk (`read_sidecar`, guarded by the
+    // driver mutex, keeps the last parse).
+    std::optional<std::map<std::string, AbiRecords>> abi;
+    CachedSidecar read_sidecar;
     // The legacy driver JIT lowers one PTX entry per metallib, so a module it
     // built holds one metallib per entry (owned like metallib_path). Empty for
     // every other module: all its kernels live in metallib_path.
@@ -449,6 +473,67 @@ SidecarStatus parse_abi_sidecar(const std::string& metallib_path, std::vector<Si
     return parse_abi_records(abi, kernels, why);
 }
 
+// The ABI records of METALLIB_PATH, a metallib of MODULE: those read before the module was published, or for a
+// caller's metallib its sidecar as it is now, parsed again only when the file changed, so that a lookup costs a stat
+// and not a parse of every initializer. kAbsent when a caller's metallib has no sidecar; kInvalid, with WHY, when the
+// sidecar cannot be read.
+SidecarStatus module_abi(CUmod_st* module, const std::string& metallib_path, AbiRecords* records, std::string* why) {
+    if (module->abi) {
+        const auto found = module->abi->find(metallib_path);
+        if (found == module->abi->end()) return SidecarStatus::kAbsent;
+        *records = found->second;
+        return SidecarStatus::kValid;
+    }
+    struct stat info {};
+    const bool stamped = ::stat((metallib_path + ".cumetal-abi").c_str(), &info) == 0;
+    const SidecarStamp stamp{info.st_dev, info.st_ino, info.st_size,
+                             info.st_mtimespec.tv_sec * 1'000'000'000LL + info.st_mtimespec.tv_nsec,
+                             info.st_ctimespec.tv_sec * 1'000'000'000LL + info.st_ctimespec.tv_nsec};
+    DriverState& state = driver_state();
+    if (stamped) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        const CachedSidecar& cached = module->read_sidecar;
+        if (cached.records != nullptr && cached.metallib_path == metallib_path && cached.stamp == stamp) {
+            *records = cached.records;
+            return SidecarStatus::kValid;
+        }
+    }
+    // A file that changes between the stat and the parse leaves a stamp that no longer matches it: the next lookup
+    // parses it again.
+    std::vector<SidecarKernel> kernels;
+    const SidecarStatus status = parse_abi_sidecar(metallib_path, &kernels, why);
+    if (status != SidecarStatus::kValid) return status;
+    AbiRecords parsed = std::make_shared<const std::vector<SidecarKernel>>(std::move(kernels));
+    if (stamped) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        module->read_sidecar = {metallib_path, stamp, parsed};
+    }
+    *records = std::move(parsed);
+    return SidecarStatus::kValid;
+}
+
+// The sidecars that the PTX JIT wrote beside the metallibs of a module, read before the module is published: the
+// module owns them, so they cannot change, and its lookups do not depend on them staying in $TMPDIR.
+CUresult read_jit_abi(const std::string& metallib_path, const std::map<std::string, std::string>& entry_metallibs,
+                      std::map<std::string, AbiRecords>* abi) {
+    std::vector<std::string> owners = {metallib_path};
+    for (const auto& [entry, path] : entry_metallibs) {
+        (void)entry;
+        if (path != metallib_path) owners.push_back(path);
+    }
+    for (const std::string& owner : owners) {
+        std::vector<SidecarKernel> kernels;
+        std::string why;
+        if (parse_abi_sidecar(owner, &kernels, &why) != SidecarStatus::kValid) {
+            std::fprintf(stderr, "cumetal: cannot read the ABI sidecar that the PTX JIT wrote for %s: %s\n",
+                         owner.c_str(), why.empty() ? "it is missing" : why.c_str());
+            return CUDA_ERROR_INVALID_IMAGE;
+        }
+        abi->emplace(owner, std::make_shared<const std::vector<SidecarKernel>>(std::move(kernels)));
+    }
+    return CUDA_SUCCESS;
+}
+
 CUresult load_function_argument_count(CUfunc_st* function) {
     if (function == nullptr || function->module == nullptr) {
         return CUDA_SUCCESS;
@@ -459,16 +544,17 @@ CUresult load_function_argument_count(CUfunc_st* function) {
     // (CUDA_ERROR_INVALID_IMAGE, as cuModuleGetGlobal answers): the module's ABI is in it, and without it a launch
     // would bind none of the kernel's globals and guess its argument count at a NULL terminator that CUDA does not
     // promise, reading past the caller's array (a launch of a kernel that used no global crashed so).
-    const auto& image_abi = function->module->image_abi;
-    std::vector<SidecarKernel> file_abi;
+    AbiRecords records;
     std::string why;
-    if (!image_abi && parse_abi_sidecar(function->metallib_path, &file_abi, &why) == SidecarStatus::kInvalid) {
+    const SidecarStatus status = module_abi(function->module, function->metallib_path, &records, &why);
+    if (status == SidecarStatus::kInvalid) {
         std::fprintf(stderr, "cumetal: cuModuleGetFunction cannot read the ABI sidecar of %s: %s\n",
                      function->metallib_path.c_str(), why.c_str());
         return CUDA_ERROR_INVALID_IMAGE;
     }
-    for (const SidecarKernel& kernel : image_abi ? *image_abi : file_abi) {
-        if (kernel.name == function->kernel_name) {
+    if (records != nullptr) {
+        for (const SidecarKernel& kernel : *records) {
+            if (kernel.name != function->kernel_name) continue;
             function->argument_count = static_cast<std::uint32_t>(kernel.info.size());
             function->has_argument_count = true;
             function->argument_info = kernel.info;
@@ -510,7 +596,7 @@ bool is_valid_module_locked(const DriverState& state, CUmodule module) {
 }
 
 CUresult create_module_from_path(const std::string& path, bool owns_path, CUmodule* out_module,
-                                 std::optional<std::vector<SidecarKernel>> image_abi = std::nullopt) {
+                                 std::optional<std::map<std::string, AbiRecords>> abi = std::nullopt) {
     if (out_module == nullptr) {
         return CUDA_ERROR_INVALID_VALUE;
     }
@@ -524,7 +610,7 @@ CUresult create_module_from_path(const std::string& path, bool owns_path, CUmodu
     }
     loaded->metallib_path = path;
     loaded->owns_metallib_path = owns_path;
-    loaded->image_abi = std::move(image_abi);
+    loaded->abi = std::move(abi);
 
     DriverState& state = driver_state();
     {
@@ -2244,39 +2330,33 @@ CUresult cuModuleGetGlobal(CUdeviceptr* dptr, size_t* bytes,
         if (bytes) *bytes = symbol.size;
         return CUDA_SUCCESS;
     };
-    const auto lookup = [&](const std::vector<SidecarKernel>& kernels) -> CUresult {
-        for (const SidecarKernel& kernel : kernels) {
-            for (const DriverGlobalSymbol& symbol : kernel.globals) {
-                if (symbol.name == name) return resolve(symbol);
-            }
-        }
-        return CUDA_ERROR_NOT_FOUND;
-    };
-    if (hmod->image_abi) return lookup(*hmod->image_abi);
-    for (const CUfunc_st* function : hmod->functions) {
-        for (const DriverGlobalSymbol& symbol : function->global_symbols) {
-            if (symbol.name == name) return resolve(symbol);
-        }
-    }
-    // A global is part of the module, not of whichever kernels the caller has
-    // looked up so far: read every kernel block the compiler recorded.
-    std::vector<std::string> sidecar_owners = {hmod->metallib_path};
-    for (const auto& [entry, path] : hmod->entry_metallibs) {
-        (void)entry;
-        if (path != hmod->metallib_path) sidecar_owners.push_back(path);
-    }
-    for (const std::string& owner : sidecar_owners) {
-        std::vector<SidecarKernel> kernels;
+    const auto lookup = [&](const std::string& owner) -> CUresult {
+        AbiRecords records;
         std::string why;
         // A prebuilt metallib may have no sidecar, and then holds no global. One that has a sidecar the driver
         // cannot read has globals that it cannot find, which is not the same as there being none.
-        if (parse_abi_sidecar(owner, &kernels, &why) == SidecarStatus::kInvalid) {
+        const SidecarStatus status = module_abi(hmod, owner, &records, &why);
+        if (status == SidecarStatus::kInvalid) {
             std::fprintf(stderr, "cumetal: cuModuleGetGlobal cannot read the ABI sidecar of %s: %s\n", owner.c_str(),
                          why.c_str());
             return CUDA_ERROR_INVALID_IMAGE;
         }
-        const CUresult found = lookup(kernels);
-        if (found != CUDA_ERROR_NOT_FOUND) return found;
+        if (records != nullptr) {
+            for (const SidecarKernel& kernel : *records) {
+                for (const DriverGlobalSymbol& symbol : kernel.globals) {
+                    if (symbol.name == name) return resolve(symbol);
+                }
+            }
+        }
+        return CUDA_ERROR_NOT_FOUND;
+    };
+    // A global is part of the module, not of whichever kernels the caller has
+    // looked up so far: search every kernel block the compiler recorded.
+    if (const CUresult found = lookup(hmod->metallib_path); found != CUDA_ERROR_NOT_FOUND) return found;
+    for (const auto& [entry, path] : hmod->entry_metallibs) {
+        (void)entry;
+        if (path == hmod->metallib_path) continue;
+        if (const CUresult found = lookup(path); found != CUDA_ERROR_NOT_FOUND) return found;
     }
     return CUDA_ERROR_NOT_FOUND;
 }
@@ -2395,7 +2475,9 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
             std::fprintf(stderr, "cumetal: cannot stage module image and ABI sidecar: %s\n", cache_error.c_str());
             return CUDA_ERROR_UNKNOWN;
         }
-        return create_module_from_path(cache_path.string(), /*owns_path=*/false, module, std::move(kernels));
+        std::map<std::string, AbiRecords> image_abi;
+        image_abi.emplace(cache_path.string(), std::make_shared<const std::vector<SidecarKernel>>(std::move(kernels)));
+        return create_module_from_path(cache_path.string(), /*owns_path=*/false, module, std::move(image_abi));
     }
 
     std::string ptx_text;
@@ -2404,8 +2486,12 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
         std::map<std::string, std::string> entry_metallibs;
         PtxJitFailure failure;
         if (emit_ptx_to_temp_metallib(ptx_text, &compiled_metallib_path, &failure, &entry_metallibs)) {
-            const CUresult load_status =
-                create_module_from_path(compiled_metallib_path, /*owns_path=*/true, module);
+            std::map<std::string, AbiRecords> abi;
+            CUresult load_status = read_jit_abi(compiled_metallib_path, entry_metallibs, &abi);
+            if (load_status == CUDA_SUCCESS) {
+                load_status = create_module_from_path(compiled_metallib_path, /*owns_path=*/true, module,
+                                                      std::move(abi));
+            }
             if (load_status != CUDA_SUCCESS) {
                 std::error_code ec;
                 std::filesystem::remove(compiled_metallib_path, ec);
