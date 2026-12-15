@@ -7181,13 +7181,21 @@ struct Importer {
                     : instruction.opcode.find(".rpi.") != std::string::npos
                         ? "ceil"
                         : "trunc";
-            } else if (instruction.opcode.find(".rni.f64.f64") != std::string::npos) {
+            } else if (instruction.opcode.find(".f64.f64") != std::string::npos &&
+                       (instruction.opcode.find(".rni.") != std::string::npos ||
+                        instruction.opcode.find(".rzi.") != std::string::npos ||
+                        instruction.opcode.find(".rmi.") != std::string::npos ||
+                        instruction.opcode.find(".rpi.") != std::string::npos)) {
+                // All four modes round: only .rni did, and floor, trunc and
+                // ceil of a double (llvm.floor.f64 in an OpenMP target region
+                // is cvt.rmi.f64.f64) returned their operand unrounded.
                 operation.result_types.front() = Type::floating(64);
 
                 operation.operands.push_back(
                     bit_container_operand(1, Type::floating(64)));
                 operation.attributes["fp64_conversion"] = "round_int";
-                operation.attributes["rounding_mode"] = "0u";
+                operation.attributes["rounding_mode"] =
+                    cvt_rounding_mode(instruction.opcode);
             } else if (instruction.opcode.find(".f64.f32") != std::string::npos) {
                 operation.result_types.front() = Type::floating(64);
 

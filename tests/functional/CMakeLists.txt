@@ -3656,6 +3656,13 @@ if(APPLE)
     set_tests_properties(functional_ptx_libdevice_conversions
         PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+    # cvt.{rni,rzi,rmi,rpi}.f64.f64 (floor, trunc, ceil and rint of a double) on the GPU, bit for bit, with the typed and
+    # the legacy backend in the fast48, wide48 and ieee64 modes (the typed backend rounded only rni).
+    add_test(NAME functional_ptx_fp64_round_to_integral
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/run_ptx_fp64_round_to_integral.py ${CMAKE_BINARY_DIR})
+    set_tests_properties(functional_ptx_fp64_round_to_integral
+        PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+
     # Modules whose entries share a synthesized helper or a .func load on the typed backend (each entry is its own
     # translation unit of one metallib), in the default and the strict typed mode.
     add_test(NAME functional_ptx_driver_shared_helpers
