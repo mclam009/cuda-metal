@@ -461,6 +461,20 @@
       "binary": "lanemask",
       "harness": "strict",
       "expect_pattern": "PASS: lanemask special registers"
+    },
+    {
+      "name": "typed_ptx_fp64_switch",
+      "subdir": "typed_ptx_fp64_switch",
+      "source": "typed_ptx_fp64_switch.cu",
+      "binary": "typed_ptx_fp64_switch",
+      "harness": "strict",
+      "expect_pattern": "PASS: typed PTX FP64 bit casts and switch jump tables",
+      "backends": [
+        "cumetal-ir"
+      ],
+      "env": {
+        "CUMETAL_FP64_MODE": "fast48"
+      }
     }
   ]
 }
