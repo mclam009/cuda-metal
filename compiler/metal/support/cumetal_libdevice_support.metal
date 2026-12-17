@@ -120,7 +120,7 @@ static float cm_tgamma_impl(float x) {
     if (x < 0.5f) {
         // Reflection: Gamma(x) Gamma(1-x) = pi / sin(pi x). 1 - x >= 0.5 here,
         // so the direct branch always applies on the far side.
-        float s = sinpi(x);
+        float s = precise::sinpi(x);
         if (s == 0.0f) return copysign(INFINITY, s);
         return 3.141592653589793f / (s * cm_tgamma_direct(1.0f - x));
     }
@@ -129,7 +129,7 @@ static float cm_tgamma_impl(float x) {
 
 static float cm_lgamma_impl(float x) {
     if (x < 0.5f) {
-        float s = sinpi(x);
+        float s = precise::sinpi(x);
         if (s == 0.0f) return INFINITY;
         return log(3.141592653589793f / fabs(s)) - cm_lgamma_direct(1.0f - x);
     }
@@ -232,11 +232,11 @@ extern "C" float cm_libdevice_rnorm4d(float w, float x, float y, float z) {
 // LLVM lowering path; calling them through cm_libdevice_* keeps the JIT and
 // typed backends on identical numerics.
 extern "C" float cm_libdevice_sinpi(float x) {
-    return sinpi(x);
+    return precise::sinpi(x);
 }
 
 extern "C" float cm_libdevice_cospi(float x) {
-    return cospi(x);
+    return precise::cospi(x);
 }
 
 extern "C" int cm_libdevice_ilogb(float x) {

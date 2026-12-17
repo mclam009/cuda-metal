@@ -162,9 +162,11 @@ static double host_normcdfinv(double p) {
     X(drcp_rz,    (float)__drcp_rz((double)(x + 0.25f)),                     \
                   (float)(1.0 / ((double)x + 0.25)),            1e-5f)       \
     /* sinpi/cospi are Metal builtins; the double forms take the binary32     \
-       fallback like the rest of the transcendentals. */                     \
-    X(sinpif,     sinpif(x),        sinf(3.141592653589793f * x), 2e-3f)       \
-    X(cospif,     cospif(x),        cosf(3.141592653589793f * x), 2e-3f)       \
+       fallback like the rest of the transcendentals. The references are      \
+       binary64, as sinf(pi * x) loses the argument's low bits and no longer  \
+       resolves the 1 ulp CUDA promises (Metal's fast sinpi is 168 ulp off). */ \
+    X(sinpif,     sinpif(x),        (float)sin(3.141592653589793 * (double)x), 1e-6f) \
+    X(cospif,     cospif(x),        (float)cos(3.141592653589793 * (double)x), 1e-6f) \
     X(sinpi_d,    (float)sinpi((double)x),                                 \
                   (float)sin(3.141592653589793 * (double)x),    2e-3f)       \
     /* logb/ilogb expose the unbiased exponent; x in (0,1) keeps it in       \
@@ -461,7 +463,8 @@ __global__ void k_sincospif(const float* in, float* out, int n) {
     }
 }
 static float ref_sincospif(float x, float) {
-    return sinf(3.141592653589793f * x) + cosf(3.141592653589793f * x);
+    return (float)(sin(3.141592653589793 * (double)x) +
+                   cos(3.141592653589793 * (double)x));
 }
 
 __global__ void k_sincospi_d(const float* in, float* out, int n) {
@@ -698,7 +701,7 @@ int main(int argc, char** argv) {
     score("frexp_d", ref_frexp_d, 0.0f);
     cudaMemset(d_out, 0, N * sizeof(float));
     k_sincospif<<<grid, block>>>(d_a, d_out, N);
-    score("sincospif", ref_sincospif, 2e-3f);
+    score("sincospif", ref_sincospif, 5e-4f);
     cudaMemset(d_out, 0, N * sizeof(float));
     k_sincospi_d<<<grid, block>>>(d_a, d_out, N);
     score("sincospi_d", ref_sincospi_d, 2e-3f);

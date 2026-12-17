@@ -162,6 +162,16 @@ MslType memory_order_type() {
     return MslType{.kind = MslTypeKind::kStruct, .struct_name = "memory_order"};
 }
 
+// CUDA's sinpi and cospi are accurate to 1 ulp over their whole domain. An
+// unqualified call takes Metal's fast variant (absolute error up to 2^-13, 168
+// ulp measured) whenever the source is compiled without -fmetal-math-fp32-
+// functions=precise, which the runtime's MTLCompileOptions never sets. The
+// wrappers (see compile_ptx_to_msl) exist because a callee's "::" does not
+// survive the identifier sanitizer.
+std::string f32_math_function_spelling(const std::string& name) {
+    return name == "sinpi" || name == "cospi" ? "cm_precise_" + name : name;
+}
+
 std::string warp_aggregated_atomic_helper_name(MslAddressSpace space) {
     return space == MslAddressSpace::kThreadgroup
                ? "cm_atomic_add_warp_aggregated_threadgroup"
@@ -5185,7 +5195,8 @@ struct AstLowerer {
                     }
                     MslExpr value;
                     if (kDirectF32.contains(callee->second)) {
-                        value = f32call(callee->second, std::move(f32args));
+                        value = f32call(f32_math_function_spelling(callee->second),
+                                        std::move(f32args));
                     } else if (callee->second == "expm1" && f32args.size() == 1) {
                         value = f32binary("-", f32call("exp", {f32args.front()}),
                                           f32literal("1.0f"));
@@ -5300,7 +5311,8 @@ struct AstLowerer {
                                 "=",
                                 MslExpression::unary("*", pointer,
                                                      MslType::uint(64)),
-                                to_f64(f32call(function, {f32args[0]})),
+                                to_f64(f32call(f32_math_function_spelling(function),
+                                               {f32args[0]})),
                                 MslType::uint(64));
                         };
                         return MslStatement::expression(MslExpression::binary(
@@ -5864,7 +5876,9 @@ struct AstLowerer {
             if ((callee->second == "sinpi" || callee->second == "cospi") &&
                 arguments.size() == 1) {
                 return declare_result(
-                    operation, unary_call(callee->second, arguments[0]));
+                    operation,
+                    unary_call(f32_math_function_spelling(callee->second),
+                               arguments[0]));
             }
             if (callee->second == "sincospi" && arguments.size() == 3) {
                 const MslType output_pointer_type =
@@ -5876,8 +5890,8 @@ struct AstLowerer {
                         "*", pointer, MslType::floating());
                     return MslExpression::binary(
                         "=", destination,
-                        MslExpression::call(function, {arguments[0]},
-                                            MslType::floating()),
+                        MslExpression::call(f32_math_function_spelling(function),
+                                            {arguments[0]}, MslType::floating()),
                         MslType::floating());
                 };
                 return MslStatement::expression(MslExpression::binary(
@@ -11203,6 +11217,19 @@ static void cm_scoped_store_u128(coherent(device) device ulong2* payload, ulong2
             return result;
         }
         result.source.insert(insertion + anchor.size(), kScopedAccessHelpers);
+    }
+    if (result.source.find("cm_precise_") != std::string::npos) {
+        static constexpr std::string_view kPreciseMathHelpers = R"msl(
+static inline float cm_precise_sinpi(float x) { return precise::sinpi(x); }
+static inline float cm_precise_cospi(float x) { return precise::cospi(x); }
+)msl";
+        const std::string anchor = "using namespace metal;\n";
+        const std::size_t insertion = result.source.find(anchor);
+        if (insertion == std::string::npos) {
+            result.error = "typed MSL precise math helper anchor is missing";
+            return result;
+        }
+        result.source.insert(insertion + anchor.size(), kPreciseMathHelpers);
     }
     if (result.source.find("cm_libdevice_") != std::string::npos) {
         static constexpr std::string_view kLibdeviceDeclarations = R"msl(
