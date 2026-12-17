@@ -1481,6 +1481,32 @@ MslFunction make_wide_atomic_u64_helper(std::string operation, bool is_signed,
             MslType::boolean()),
         std::move(critical)));
 
+    // One lane of a SIMD-group at a time spins on the lock, in the order of
+    // their rank among the active lanes. With all the lanes of every group
+    // spinning, a holder's release waited behind thousands of other
+    // exchanges to the same word, and the kernel often ran into the GPU's
+    // watchdog (see the commit message for the measurements).
+    const MslExpr pending =
+        MslExpression::identifier("pending", MslType::boolean());
+    const MslExpr rank = MslExpression::identifier("rank", MslType::uint());
+    const MslExpr turn = MslExpression::identifier("turn", MslType::uint());
+    std::vector<MslStmt> my_turn;
+    my_turn.push_back(MslStatement::while_statement(
+        MslExpression::unary("!", done, MslType::boolean()), std::move(retry)));
+    my_turn.push_back(MslStatement::assignment(
+        pending, MslExpression::literal("false", MslType::boolean())));
+    std::vector<MslStmt> rounds;
+    rounds.push_back(MslStatement::if_statement(
+        MslExpression::binary(
+            "&&", pending,
+            MslExpression::binary("==", rank, turn, MslType::boolean()),
+            MslType::boolean()),
+        std::move(my_turn)));
+    rounds.push_back(MslStatement::assignment(
+        turn, MslExpression::binary(
+                  "+", turn, MslExpression::literal("1u", MslType::uint()),
+                  MslType::uint())));
+
     MslFunction helper;
     helper.name = wide_atomic_helper_name(operation, is_signed, address_space);
     helper.return_type = u64;
@@ -1495,8 +1521,20 @@ MslFunction make_wide_atomic_u64_helper(std::string operation, bool is_signed,
     helper.statements.push_back(MslStatement::variable(
         MslType::boolean(), "done",
         MslExpression::literal("false", MslType::boolean())));
+    helper.statements.push_back(MslStatement::variable(
+        MslType::boolean(), "pending",
+        MslExpression::literal("true", MslType::boolean())));
+    helper.statements.push_back(MslStatement::variable(
+        MslType::uint(), "rank",
+        MslExpression::call("simd_prefix_exclusive_sum",
+                            {MslExpression::literal("1u", MslType::uint())},
+                            MslType::uint()),
+        true));
+    helper.statements.push_back(MslStatement::variable(
+        MslType::uint(), "turn", MslExpression::literal("0u", MslType::uint())));
     helper.statements.push_back(MslStatement::while_statement(
-        MslExpression::unary("!", done, MslType::boolean()), std::move(retry)));
+        MslExpression::call("simd_any", {pending}, MslType::boolean()),
+        std::move(rounds)));
     helper.statements.push_back(MslStatement::return_statement(result));
     return helper;
 }

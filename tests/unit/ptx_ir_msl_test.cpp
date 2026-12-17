@@ -4497,6 +4497,15 @@ ret;
                          "cm_wide_atomic_cas_threadgroup_u64(threadgroup ulong* payload") !=
                          std::string::npos,
                  "lock-backed wide atomics use device-coherent payloads only for device memory");
+    ok &= expect(wide_atomic.ok &&
+                     wide_atomic.source.find(
+                         "uint const rank = simd_prefix_exclusive_sum(1u);") !=
+                         std::string::npos &&
+                     wide_atomic.source.find("while (simd_any(pending))") !=
+                         std::string::npos &&
+                     wide_atomic.source.find("if (pending && rank == turn)") !=
+                         std::string::npos,
+                 "lock-backed wide atomics let one lane of a SIMD-group at a time spin on the lock");
 
     const std::string scoped_wide_ptx = R"ptx(
 .version 8.0
